@@ -34,7 +34,34 @@ fast_lib.fb_encode_uxf2.restype = ctypes.c_size_t
 frame_cond = threading.Condition()
 log_lock = threading.Lock()
 input_lock = threading.Lock()
+input_fd_cache = {"fd": -1, "path": ""}
 held_keys = {}
+
+
+def write_input_records(payload):
+    """Write evdev records using a cached O_APPEND descriptor (under input_lock) to avoid open/close churn."""
+    fd = input_fd_cache["fd"]
+    if fd < 0 or input_fd_cache["path"] != INPUT_PATH:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        fd = os.open(INPUT_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+        input_fd_cache["fd"] = fd
+        input_fd_cache["path"] = INPUT_PATH
+    try:
+        os.write(fd, payload)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        input_fd_cache["fd"] = -1
+        fd = os.open(INPUT_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+        input_fd_cache["fd"] = fd
+        input_fd_cache["path"] = INPUT_PATH
+        os.write(fd, payload)
 
 DELTA_RING_MAX = 24
 DEFAULT_MODE_HZ = 120
@@ -317,11 +344,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                             elif val == 0:
                                 held_keys.pop(code, None)
                     try:
-                        fd = os.open(INPUT_PATH, os.O_WRONLY | os.O_APPEND)
-                        try:
-                            os.write(fd, body)
-                        finally:
-                            os.close(fd)
+                        write_input_records(body)
                     except Exception:
                         pass
             self.send_response(204)
@@ -363,11 +386,7 @@ def key_watchdog():
                 pkt += struct.pack("<HHi", 1, c, 0)
             pkt += struct.pack("<HHi", 0, 0, 0)
             try:
-                fd = os.open(INPUT_PATH, os.O_WRONLY | os.O_APPEND)
-                try:
-                    os.write(fd, bytes(pkt))
-                finally:
-                    os.close(fd)
+                write_input_records(bytes(pkt))
             except Exception:
                 pass
 

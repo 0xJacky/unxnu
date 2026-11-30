@@ -157,15 +157,29 @@ class TestFbFastAndStreamDaemons(unittest.TestCase):
         mod.frame_times.extend([10.0, 10.4, 10.9, 11.2])
         self.assertEqual(mod.measured_fps(11.3), 3)
 
+        in_file = self.tmp_path / "cached-input.bin"
+        mod.INPUT_PATH = str(in_file)
+        mod.write_input_records(b"\x01\x00\x10\x01\x01\x00\x00\x00")
+        first_fd = mod.input_fd_cache["fd"]
+        self.assertGreaterEqual(first_fd, 0)
+        mod.write_input_records(b"\x00\x00\x00\x00\x00\x00\x00\x00")
+        self.assertEqual(mod.input_fd_cache["fd"], first_fd)
+        self.assertEqual(in_file.read_bytes(), b"\x01\x00\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        os.close(mod.input_fd_cache["fd"])
+        mod.input_fd_cache["fd"] = -1
+
     def test_pvg_streamd_triple_buffer_and_cursor_mode_guard(self):
         # Start a mock VM upstream server for /status, /input, /console
-        received = {"input": bytearray(), "console": bytearray()}
+        received = {"input": bytearray(), "console": bytearray(), "conns": set(), "input_posts": 0}
 
         class MockUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, fmt, *args):
                 pass
 
             def do_GET(self):
+                received["conns"].add(self.client_address[1])
                 if self.path.startswith("/status"):
                     body = json.dumps({
                         "ok": True,
@@ -185,16 +199,23 @@ class TestFbFastAndStreamDaemons(unittest.TestCase):
                     self.wfile.write(body)
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_POST(self):
+                received["conns"].add(self.client_address[1])
                 n = int(self.headers.get("Content-Length", "0"))
                 data = self.rfile.read(n)
                 if self.path == "/input":
                     received["input"].extend(data)
+                    received["input_posts"] += 1
                 elif self.path == "/console":
                     received["console"].extend(data)
                 self.send_response(204)
+                self.send_header("Content-Length", "0")
+                if received["input_posts"] == 3 and self.path == "/input":
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 self.end_headers()
 
         up_port = free_port()
@@ -303,19 +324,20 @@ class TestFbFastAndStreamDaemons(unittest.TestCase):
                 self.assertEqual((uw3, uh3, tiles3, kf3), (w, h, 2, 0))
                 self.assertEqual(canvas, expected_rgba_from_bgra(bytes(f3)))
 
-                # 4. Proxy POST /input & /console
+                # 4. Proxy POST /input burst (verifying keep-alive reuse + reconnect on close) & /console
                 c = http.client.HTTPConnection("127.0.0.1", pvg_port, timeout=2)
                 ev_pkt = struct.pack("<HHi", 1, 28, 1)
-                c.request("POST", "/input", body=ev_pkt, headers={"Content-Length": str(len(ev_pkt))})
-                r_in = c.getresponse()
-                r_in.read()
-                self.assertEqual(r_in.status, 204)
+                for _ in range(6):
+                    c.request("POST", "/input", body=ev_pkt, headers={"Content-Length": str(len(ev_pkt))})
+                    r_in = c.getresponse()
+                    r_in.read()
+                    self.assertEqual(r_in.status, 204)
                 c.request("POST", "/console", body=b"uname -a\n", headers={"Content-Length": "9"})
                 r_con = c.getresponse()
                 r_con.read()
                 self.assertEqual(r_con.status, 204)
                 c.close()
-                self.assertEqual(bytes(received["input"]), ev_pkt)
+                self.assertEqual(bytes(received["input"]), ev_pkt * 6)
                 self.assertEqual(bytes(received["console"]), b"uname -a\n")
         finally:
             proc.terminate()

@@ -149,18 +149,42 @@ def encode_legacy_rgba(bgra_buf, w, h):
     return rgba_buf.raw
 
 
+_vm_tls = threading.local()
+
+
+def _get_vm_conn(force_new=False):
+    conn = getattr(_vm_tls, "conn", None)
+    port = getattr(_vm_tls, "port", None)
+    if force_new or conn is None or port != VM_UPSTREAM_PORT:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conn = http.client.HTTPConnection("127.0.0.1", VM_UPSTREAM_PORT, timeout=1.5)
+        _vm_tls.conn = conn
+        _vm_tls.port = VM_UPSTREAM_PORT
+    return conn
+
+
 def proxy_vm(method, path, body=None):
-    conn = http.client.HTTPConnection("127.0.0.1", VM_UPSTREAM_PORT, timeout=1.5)
-    try:
-        headers = {"Content-Length": str(len(body))} if body is not None else {}
-        conn.request(method, path, body=body, headers=headers)
-        resp = conn.getresponse()
-        data = resp.read()
-        return resp.status, data
-    except Exception:
-        return 502, b""
-    finally:
-        conn.close()
+    headers = {"Connection": "keep-alive"}
+    if body is not None:
+        headers["Content-Length"] = str(len(body))
+    for attempt in range(2):
+        conn = _get_vm_conn(force_new=(attempt > 0))
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, data
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _vm_tls.conn = None
+    return 502, b""
 
 
 class PvgStreamHandler(BaseHTTPRequestHandler):

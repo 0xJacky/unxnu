@@ -196,6 +196,126 @@ test("server.mjs COOP/COEP headers, HTTP Range 206/416, path traversal guard, an
   }
 });
 
+test("web/index.html inline module syntax & 4K pointer single/double-click stabilizer", async () => {
+  const html = fs.readFileSync(path.join(ROOT, "web/index.html"), "utf8");
+  const m = html.match(/<script type="module">([\s\S]*?)<\/script>/);
+  assert.ok(m, "web/index.html must contain <script type=\"module\">");
+  const scriptSrc = m[1];
+
+  // 1. Syntax-check inline module via node --check --input-type=module
+  await new Promise((resolve, reject) => {
+    const chk = spawn(process.execPath, ["--check", "--input-type=module"], { stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    chk.stderr.on("data", (c) => { err += c.toString("utf8"); });
+    chk.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`web/index.html JS syntax error:\n${err}`))));
+    chk.stdin.end(scriptSrc);
+  });
+
+  // 2. Extract and run the pointer stabilizer unit logic against simulated DOM events
+  const startIdx = scriptSrc.indexOf("const DRAG_DEADZONE_PX =");
+  const endIdx = scriptSrc.indexOf("let wheelAccum = 0;");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Pointer stabilizer region must exist in web/index.html");
+  const snippet = scriptSrc.slice(startIdx, endIdx);
+
+  let fakeNow = 1000;
+  const scheduled = [];
+  const emitted = [];
+  const canvasListeners = {};
+  const winListeners = {};
+  let rect = { left: 0, top: 0, width: 960, height: 540 };
+  const fakeCanvas = {
+    width: 3840,
+    height: 2160,
+    focus() {},
+    setPointerCapture() {},
+    releasePointerCapture() {},
+    getBoundingClientRect: () => rect,
+    addEventListener(ev, fn) { canvasListeners[ev] = fn; },
+  };
+  const fakeWindow = {
+    addEventListener(ev, fn) { winListeners[ev] = fn; },
+  };
+
+  const fn = new Function(
+    "canvas", "window", "performance", "setTimeout", "clearTimeout", "pushXnuInput", "queueNativeEv", "currentVm",
+    `"use strict"; let showSoftCursorOverlay = false;\n${snippet}\nreturn { canvasClientToNorm };`
+  );
+  const { canvasClientToNorm } = fn(
+    fakeCanvas,
+    fakeWindow,
+    { now: () => fakeNow },
+    (cb, ms) => { const item = { fireAt: fakeNow + ms, cb, cancelled: false }; scheduled.push(item); return item; },
+    (item) => { if (item) item.cancelled = true; },
+    (t, c, v) => emitted.push([fakeNow, t, c, v]),
+    () => {},
+    { isNativeStream: true }
+  );
+
+  function advanceTo(t) {
+    fakeNow = t;
+    for (const s of scheduled) {
+      if (!s.cancelled && s.fireAt <= fakeNow) {
+        s.cancelled = true;
+        s.cb();
+      }
+    }
+  }
+
+  // (a) Single-click with 3.5px press micro-jitter must NOT emit any EV_ABS while button is held
+  canvasListeners.pointerdown({ button: 0, pointerId: 1, clientX: 200, clientY: 150, preventDefault() {} });
+  advanceTo(1010);
+  canvasListeners.pointermove({ clientX: 203, clientY: 151.5 });
+  advanceTo(1035);
+  winListeners.pointerup({ button: 0, pointerId: 1, clientX: 203, clientY: 151.5 });
+  assert.deepEqual(emitted, [
+    [1000, 3, 0, Math.round((200 / 960) * 32767)],
+    [1000, 3, 1, Math.round((150 / 540) * 32767)],
+    [1000, 1, 0x110, 1],
+    [1035, 1, 0x110, 0],
+  ]);
+
+  // (b) Double-click with 5px hover drift + 4px press wobble must lock both clicks to identical coords
+  emitted.length = 0;
+  advanceTo(2000);
+  canvasListeners.pointerdown({ button: 0, pointerId: 2, clientX: 480, clientY: 270, preventDefault() {} });
+  advanceTo(2030);
+  winListeners.pointerup({ button: 0, pointerId: 2, clientX: 482, clientY: 271 });
+  advanceTo(2110);
+  canvasListeners.pointermove({ clientX: 484, clientY: 273 }); // inside 8px multi-click radius -> suppressed!
+  advanceTo(2150);
+  canvasListeners.pointerdown({ button: 0, pointerId: 3, clientX: 485, clientY: 273, preventDefault() {} });
+  advanceTo(2160);
+  canvasListeners.pointermove({ clientX: 488, clientY: 275 }); // < 6px from raw (485,273) -> suppressed!
+  advanceTo(2185);
+  winListeners.pointerup({ button: 0, pointerId: 3, clientX: 488, clientY: 275 });
+  const cxNorm = Math.round((480 / 960) * 32767);
+  const cyNorm = Math.round((270 / 540) * 32767);
+  assert.deepEqual(emitted, [
+    [2000, 3, 0, cxNorm],
+    [2000, 3, 1, cyNorm],
+    [2000, 1, 0x110, 1],
+    [2030, 1, 0x110, 0],
+    [2150, 3, 0, cxNorm],
+    [2150, 3, 1, cyNorm],
+    [2150, 1, 0x110, 1],
+    [2185, 1, 0x110, 0],
+  ]);
+
+  // (c) 0ms MacBook trackpad tap-to-click paces release at +22ms instead of 0ms coalescing
+  emitted.length = 0;
+  advanceTo(3000);
+  canvasListeners.pointerdown({ button: 0, pointerId: 4, clientX: 100, clientY: 100, preventDefault() {} });
+  winListeners.pointerup({ button: 0, pointerId: 4, clientX: 100, clientY: 100 });
+  assert.equal(emitted.filter((e) => e[2] === 0x110 && e[3] === 0).length, 0);
+  advanceTo(3023);
+  assert.equal(emitted.filter((e) => e[2] === 0x110 && e[3] === 0).length, 1);
+
+  // (d) 16:10 fullscreen letterbox mapping (960x600 container displaying 16:9 3840x2160 -> 30px top/bottom bars)
+  rect = { left: 0, top: 0, width: 960, height: 600 };
+  assert.deepEqual(canvasClientToNorm({ clientX: 480, clientY: 30 }), { normX: Math.round(0.5 * 32767), normY: 0 });
+  assert.deepEqual(canvasClientToNorm({ clientX: 480, clientY: 570 }), { normX: Math.round(0.5 * 32767), normY: 32767 });
+});
+
 const wasmPath = path.join(ROOT, "dist/unxnu.wasm");
 const bundlePath = path.join(ROOT, "dist/rootfs-bundle.json");
 const hasBuiltWasm = fs.existsSync(wasmPath) && fs.existsSync(bundlePath);
