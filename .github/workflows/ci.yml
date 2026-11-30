@@ -19,10 +19,10 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24 (WebAssembly Memory64 + JSPI)
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Apply submodule research patches & verify idempotence
         run: |
@@ -41,10 +41,10 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24 (WebAssembly Memory64 + JSPI)
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Cache & install Zig 0.16.0 (aarch64-macos)
         id: zig-cache

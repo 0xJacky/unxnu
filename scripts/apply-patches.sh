@@ -9,15 +9,22 @@ cd "$ROOT_DIR"
 apply_git_patch() {
   local dir="$1"
   local patch_file="$2"
+  local base_name
+  base_name="$(basename "$patch_file")"
   if [ ! -d "$dir/.git" ] && [ ! -f "$dir/.git" ]; then
     echo "Error: submodule '$dir' is not initialized. Run: git submodule update --init --recursive" >&2
     exit 1
   fi
-  if git -C "$dir" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
-    echo "[skip] $patch_file already applied to $dir/"
+  local git_dir
+  git_dir="$(git -C "$dir" rev-parse --absolute-git-dir)"
+  local stamp="$git_dir/unxnu-applied-$base_name"
+  if [ -f "$stamp" ] || git -C "$dir" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+    touch "$stamp"
+    echo "[skip] $base_name already applied to $dir/"
   else
-    echo "[apply] Applying $(basename "$patch_file") -> $dir/"
+    echo "[apply] Applying $base_name -> $dir/"
     git -C "$dir" apply "$patch_file"
+    touch "$stamp"
   fi
 }
 
