@@ -1,6 +1,6 @@
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_command_buffer.c build/krun-src/virgl/src/venus/vkr_command_buffer.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_command_buffer.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_command_buffer.c	2026-11-30 00:07:52
+diff -ruN a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+--- a/src/venus/vkr_command_buffer.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_command_buffer.c	2026-11-30 16:31:27
 @@ -4,6 +4,7 @@
   */
  
@@ -22,9 +22,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
     VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
  }
  
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.c build/krun-src/virgl/src/venus/vkr_context.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_context.c	2026-11-30 12:31:37
+diff -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+--- a/src/venus/vkr_context.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_context.c	2026-11-30 16:31:27
 @@ -434,7 +434,25 @@
     ctx->wait_ring.id = ring->id;
     ctx->wait_ring.seqno = ring_seqno;
@@ -44,7 +44,7 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
 +            ts.tv_nsec -= 1000000000L;
 +         }
 +         int w = cnd_timedwait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex, &ts);
-+         if (w != thrd_success && w != thrd_timeout)
++         if (w != thrd_success && w != thrd_busy && w != thrd_timeout)
 +            ok = false;
 +      } else {
 +         ok = cnd_wait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex) == thrd_success;
@@ -61,9 +61,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
     if (vkr_cs_encoder_init(&ctx->encoder, &ctx->cs_fatal_error))
        goto err_cs_encoder_init;
  
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.h build/krun-src/virgl/src/venus/vkr_context.h
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.h	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_context.h	2026-11-30 13:08:42
+diff -ruN a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+--- a/src/venus/vkr_context.h	2025-10-28 18:45:33
++++ b/src/venus/vkr_context.h	2026-11-30 16:31:27
 @@ -189,14 +189,20 @@
  vkr_context_free_object(struct hash_entry *entry);
  
@@ -87,9 +87,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
     mtx_unlock(&ctx->object_mutex);
  }
  
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.c build/krun-src/virgl/src/venus/vkr_cs.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_cs.c	2026-11-30 12:30:13
+diff -ruN a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+--- a/src/venus/vkr_cs.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_cs.c	2026-11-30 16:31:27
 @@ -52,11 +52,13 @@
  void
  vkr_cs_decoder_init(struct vkr_cs_decoder *dec,
@@ -105,9 +105,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
  }
  
  void
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.h build/krun-src/virgl/src/venus/vkr_cs.h
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.h	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_cs.h	2026-11-30 12:30:12
+diff -ruN a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+--- a/src/venus/vkr_cs.h	2025-10-28 18:45:33
++++ b/src/venus/vkr_cs.h	2026-11-30 16:31:27
 @@ -61,6 +61,7 @@
  
  struct vkr_cs_decoder {
@@ -140,9 +140,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
     if (unlikely(!obj || obj->type != type)) {
        if (obj)
           vkr_log("object %" PRIu64 " has type %d, not %d", id, obj->type, type);
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.c build/krun-src/virgl/src/venus/vkr_device.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_device.c	2026-11-30 13:10:02
+diff -ruN a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_device.c	2026-11-30 16:31:27
 @@ -148,6 +148,7 @@
     list_inithead(&dev->free_syncs);
  
@@ -225,9 +225,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
  
     list_del(&dev->base.track_head);
  
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.h build/krun-src/virgl/src/venus/vkr_device.h
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.h	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_device.h	2026-11-30 13:08:44
+diff -ruN a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h	2025-10-28 18:45:33
++++ b/src/venus/vkr_device.h	2026-11-30 16:31:27
 @@ -25,9 +25,29 @@
     struct list_head free_syncs;
  
@@ -286,9 +286,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
  }
  
  #endif /* VKR_DEVICE_H */
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_pipeline.c build/krun-src/virgl/src/venus/vkr_pipeline.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_pipeline.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_pipeline.c	2026-11-30 00:07:52
+diff -ruN a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+--- a/src/venus/vkr_pipeline.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_pipeline.c	2026-11-30 16:31:27
 @@ -104,17 +104,66 @@
  }
  
@@ -410,9 +410,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
  }
  
  void
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_query_pool.c build/krun-src/virgl/src/venus/vkr_query_pool.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_query_pool.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_query_pool.c	2026-11-30 13:08:47
+diff -ruN a/src/venus/vkr_query_pool.c b/src/venus/vkr_query_pool.c
+--- a/src/venus/vkr_query_pool.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_query_pool.c	2026-11-30 16:31:27
 @@ -6,6 +6,7 @@
  #include "vkr_query_pool.h"
  
@@ -458,9 +458,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
     vkr_query_pool_destroy_and_remove(dispatch->data, args);
  }
  
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_queue.c build/krun-src/virgl/src/venus/vkr_queue.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_queue.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_queue.c	2026-11-30 13:10:00
+diff -ruN a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+--- a/src/venus/vkr_queue.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_queue.c	2026-11-30 16:31:27
 @@ -4,6 +4,9 @@
   */
  
@@ -544,9 +544,9 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
  }
  
  static void
-diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_ring.c build/krun-src/virgl/src/venus/vkr_ring.c
---- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_ring.c	2025-10-28 18:45:33
-+++ build/krun-src/virgl/src/venus/vkr_ring.c	2026-11-30 12:30:17
+diff -ruN a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+--- a/src/venus/vkr_ring.c	2025-10-28 18:45:33
++++ b/src/venus/vkr_ring.c	2026-11-30 16:31:27
 @@ -7,6 +7,9 @@
  
  #include <stdio.h>
@@ -629,3 +629,328 @@ diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglr
  
     return ret;
  }
+diff -ruN a/src/venus_context.c b/src/venus_context.c
+--- a/src/venus_context.c	2025-10-28 18:45:33
++++ b/src/venus_context.c	2026-11-30 16:31:27
+@@ -16,6 +16,7 @@
+ };
+ 
+ struct list_head contexts;
++static mtx_t contexts_mutex;
+ 
+ static inline void
+ venus_context_resource_add(struct venus_context *ctx, uint32_t res_id)
+@@ -174,94 +175,62 @@
+ {
+    struct venus_fence *fence = NULL;
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
++   mtx_lock(&ctx->free_fences_mutex);
+    if (!list_is_empty(&ctx->free_fences)) {
+       fence = list_first_entry(&ctx->free_fences, struct venus_fence, head);
+       list_del(&fence->head);
+    }
++   mtx_unlock(&ctx->free_fences_mutex);
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
+-
+    return fence ? fence : malloc(sizeof(*fence));
+ }
+ 
+ static void
+ venus_context_free_fence(struct venus_context *ctx, struct venus_fence *fence)
+ {
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
++   mtx_lock(&ctx->free_fences_mutex);
+    list_add(&fence->head, &ctx->free_fences);
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
++   mtx_unlock(&ctx->free_fences_mutex);
+ }
+ 
+-#if 0
+-static uint32_t
+-venus_context_load_timeline_seqno(struct venus_context *ctx, uint32_t ring_idx)
+-{
+-   return atomic_load(&ctx->timeline_seqnos[ring_idx]);
+-}
+-#endif
+-
+ static void
+ venus_context_retire_fences_internal(struct venus_context *ctx, uint32_t ring_idx, uint32_t seqno)
+ {
+    struct venus_timeline *timeline = &ctx->timelines[ring_idx];
++   struct list_head retired;
++   list_inithead(&retired);
+ 
++   mtx_lock(&ctx->timeline_mutex);
+    timeline->cur_seqno = seqno;
+-   //timeline->cur_seqno_stall_count = 0;
+ 
+-   //fprintf(stderr, "%s: ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
+-
+    list_for_each_entry_safe (struct venus_fence, fence, &timeline->fences, head) {
+       if (!venus_fence_is_signaled(fence, timeline->cur_seqno))
+-         return;
++         break;
+ 
+-      //fprintf(stderr, "%s: fence_retire ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
+-      ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
++      list_del(&fence->head);
++      list_addtail(&fence->head, &retired);
++   }
++   if (list_is_empty(&timeline->fences))
++      ctx->timeline_busy_mask &= ~(1ull << ring_idx);
++   mtx_unlock(&ctx->timeline_mutex);
+ 
++   list_for_each_entry_safe (struct venus_fence, fence, &retired, head) {
+       list_del(&fence->head);
++      ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
+       venus_context_free_fence(ctx, fence);
+    }
+ }
+ 
+ static void
+-venus_context_retire_fences(struct virgl_context *base)
++venus_context_retire_fences(UNUSED struct virgl_context *base)
+ {
+    fprintf(stderr, "%s: UNIMPLEMENTED\n", __func__);
+-#if 0
+-   struct proxy_context *ctx = (struct proxy_context *)base;
+-
+-   uint64_t new_busy_mask = 0;
+-   uint64_t old_busy_mask = ctx->timeline_busy_mask;
+-   while (old_busy_mask) {
+-      const uint32_t ring_idx = u_bit_scan64(&old_busy_mask);
+-      const uint32_t cur_seqno = proxy_context_load_timeline_seqno(ctx, ring_idx);
+-      if (!proxy_context_retire_timeline_fences_locked(ctx, ring_idx, cur_seqno))
+-         new_busy_mask |= 1ull << ring_idx;
+-   }
+-
+-   ctx->timeline_busy_mask = new_busy_mask;
+-
+-   if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-      mtx_unlock(&ctx->timeline_mutex);
+-#endif
+ }
+ 
+ static int
+-venus_context_get_fencing_fd(struct virgl_context *base)
++venus_context_get_fencing_fd(UNUSED struct virgl_context *base)
+ {
+-   struct venus_context *ctx = (struct venus_context *)base;
+-
+-   //fprintf(stderr, "%s: UNIMPLEMENTED\n", __func__);
+-
+-   //assert(!(venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB));
+-   //return ctx->sync_thread.fence_eventfd;
++   return -1;
+ }
+ 
+ static int
+@@ -271,10 +240,7 @@
+                            uint64_t fence_id)
+ {
+    struct venus_context *ctx = (struct venus_context *)base;
+-   const uint64_t old_busy_mask = ctx->timeline_busy_mask;
+ 
+-   //fprintf(stderr, "%s: ring_idx=%d fence_id=%llu\n", __func__, ring_idx, fence_id);
+-
+    if (ring_idx >= VENUS_CONTEXT_TIMELINE_COUNT)
+       return -EINVAL;
+ 
+@@ -283,34 +249,27 @@
+    if (!fence)
+       return -ENOMEM;
+ 
++   mtx_lock(&ctx->timeline_mutex);
++   const uint32_t seqno = ++timeline->next_seqno;
+    fence->flags = flags;
+-   fence->seqno = timeline->next_seqno++;
++   fence->seqno = seqno;
+    fence->fence_id = fence_id;
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
+    list_addtail(&fence->head, &timeline->fences);
+    ctx->timeline_busy_mask |= 1ull << ring_idx;
++   mtx_unlock(&ctx->timeline_mutex);
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
+-
+-   if (vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, fence_id))
++   if (vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, seqno))
+       return 0;
+ 
+    /* recover timeline fences and busy_mask on submit_fence request failure */
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
++   mtx_lock(&ctx->timeline_mutex);
+    list_del(&fence->head);
+-   ctx->timeline_busy_mask = old_busy_mask;
++   if (list_is_empty(&timeline->fences))
++      ctx->timeline_busy_mask &= ~(1ull << ring_idx);
++   mtx_unlock(&ctx->timeline_mutex);
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
+-
+    venus_context_free_fence(ctx, fence);
+-   //fprintf(stderr, "%s: failed to submit fence\n", __func__);
+    return -1;
+ }
+ 
+@@ -320,12 +279,14 @@
+ {
+    struct venus_context *ctx = NULL;
+ 
++   mtx_lock(&contexts_mutex);
+    list_for_each_entry (struct venus_context, iter, &contexts, head) {
+       if (iter->base.ctx_id == ctx_id) {
+          ctx = iter;
+          break;
+       }
+    }
++   mtx_unlock(&contexts_mutex);
+ 
+    return ctx;
+ }
+@@ -333,13 +294,17 @@
+ static void
+ venus_add_context(struct venus_context *ctx)
+ {
++   mtx_lock(&contexts_mutex);
+    list_addtail(&ctx->head, &contexts);
++   mtx_unlock(&contexts_mutex);
+ }
+ 
+ static void
+ venus_remove_context(struct venus_context *ctx)
+ {
++   mtx_lock(&contexts_mutex);
+    list_del(&ctx->head);
++   mtx_unlock(&contexts_mutex);
+ }
+ 
+ static void
+@@ -349,12 +314,22 @@
+ 
+    vkr_renderer_destroy_context(base->ctx_id);
+ 
+-   list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head)
++   venus_remove_context(ctx);
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->timelines); i++) {
++      list_for_each_entry_safe (struct venus_fence, fence, &ctx->timelines[i].fences, head) {
++         list_del(&fence->head);
++         free(fence);
++      }
++   }
++   list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head) {
++      list_del(&fence->head);
+       free(fence);
++   }
++   mtx_destroy(&ctx->timeline_mutex);
++   mtx_destroy(&ctx->free_fences_mutex);
+    venus_context_resource_table_fini(ctx);
+ 
+-   venus_remove_context(ctx);
+-
+    free(ctx);
+ }
+ 
+@@ -390,17 +365,19 @@
+ {
+    struct venus_context *ctx;
+ 
+-   //fprintf(stderr, "%s: entry\n", __func__);
+-
+    if (!vkr_renderer_create_context(ctx_id, ctx_flags, debug_len, debug_name)) {
+       return NULL;
+    }
+ 
+    ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
++      vkr_renderer_destroy_context(ctx_id);
+       return NULL;
+    }
+ 
++   ctx->base.ctx_id = ctx_id;
++   mtx_init(&ctx->timeline_mutex, mtx_plain);
++   mtx_init(&ctx->free_fences_mutex, mtx_plain);
+    venus_context_init_base(ctx);
+    venus_context_resource_table_init(ctx);
+    venus_context_init_timelines(ctx);
+@@ -415,14 +392,16 @@
+                              const char *message,
+                              UNUSED void* user_data)
+ {
+-   //fprintf(stderr, "%s: %s\n", __func__, message);
++   fprintf(stderr, "vkr: %s\n", message);
++   fflush(stderr);
+ }
+ 
+ static void
+ venus_state_cb_retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
+ {
+    struct venus_context *ctx = venus_lookup_context(ctx_id);
+-   assert(ctx);
++   if (!ctx)
++      return;
+ 
+    const uint32_t seqno = (uint32_t)fence_id;
+    venus_context_retire_fences_internal(ctx, ring_idx, seqno);
+@@ -436,14 +415,14 @@
+ int
+ venus_renderer_init(void)
+ {
+-   //fprintf(stderr, "%s: entry\n", __func__);
+-
+    list_inithead(&contexts);
++   mtx_init(&contexts_mutex, mtx_plain);
+ 
+    static const uint32_t required_flags =
+       VKR_RENDERER_THREAD_SYNC | VKR_RENDERER_ASYNC_FENCE_CB;
+ 
+    if (!vkr_renderer_init(required_flags, &venus_state_cbs)) {
++      mtx_destroy(&contexts_mutex);
+       return -1;
+    }
+ 
+diff -ruN a/src/venus_context.h b/src/venus_context.h
+--- a/src/venus_context.h	2025-10-28 18:45:33
++++ b/src/venus_context.h	2026-11-30 16:31:27
+@@ -7,6 +7,7 @@
+ #include <stdatomic.h>
+ #include <stdbool.h>
+ 
++#include "c11/threads.h"
+ #include "util/hash_table.h"
+ #include "util/list.h"
+ #include "util/macros.h"
+@@ -33,14 +34,14 @@
+    /* this tracks resources early attached in get_blob */
+    struct hash_table *resource_table;
+ 
+-   //mtx_t timeline_mutex;
++   mtx_t timeline_mutex;
+    struct venus_timeline timelines[VENUS_CONTEXT_TIMELINE_COUNT];
+    /* which timelines have fences */
+    uint64_t timeline_busy_mask;
+    /* this points a region of shmem updated by the render worker */
+    const volatile atomic_uint *timeline_seqnos;
+ 
+-   //mtx_t free_fences_mutex;
++   mtx_t free_fences_mutex;
+    struct list_head free_fences;
+ };
+ 

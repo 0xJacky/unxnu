@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * fb_fast.c — ARM64 NEON 64x64 Dirty-Tile Encoder (UXF2) & BGRA->RGBA Swizzler
+ * fb_fast.c — 64x64 Dirty-Tile Encoder (UXF2, memcmp diff) & ARM64 NEON BGRA->RGBA Swizzler
  * Compiles inside the arm64 Linux VM as /opt/xnulinux/libfb_fast.so:
  *   gcc -O3 -mcpu=native -shared -fPIC scripts/fb_fast.c -o /opt/xnulinux/libfb_fast.so
  */

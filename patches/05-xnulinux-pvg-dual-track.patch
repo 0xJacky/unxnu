@@ -1,0 +1,479 @@
+diff --git a/kexts/XnuPVG/XnuPVG.cpp b/kexts/XnuPVG/XnuPVG.cpp
+new file mode 100644
+index 0000000..7d51e98
+--- /dev/null
++++ b/kexts/XnuPVG/XnuPVG.cpp
+@@ -0,0 +1,385 @@
++// SPDX-License-Identifier: APSL-2.0
++// XnuPVG: AppleARMIODevice platform bridge for Apple's native ParavirtualizedGraphics guest drivers
++// (AppleParavirtIOSurface + AppleParavirtGPUIOGPUFamily) on UnXNU / xnulinux.
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOInterrupts.h>
++#include <IOKit/IOLib.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <mach/kmod.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSString.h>
++
++extern "C" task_t kernel_task;
++
++class AppleARMIO;
++
++// Exact ABI layout of com.apple.driver.AppleARMPlatform's AppleARMIODevice in macOS 27.2 (vma2):
++// sizeof(IOService) == 0x88, sizeof(AppleARMIODevice) == 0x108, 289 virtual slots (verified by kclink vtable check).
++class AppleARMIODevice : public IOService {
++    OSDeclareDefaultStructors(AppleARMIODevice)
++protected:
++    uint8_t fAppleARMIODeviceStorage[0x108 - sizeof(IOService)];
++public:
++    enum DevicePowerState : uint32_t { kDevicePowerOff = 0, kDevicePowerOn = 1 };
++
++    kern_return_t Dispatch(const IORPC rpc) override;
++    IOReturn getResources(void) override;
++    IOService *matchLocation(IOService *client) override;
++    bool compareName(OSString *name, OSString **matched = nullptr) const override;
++
++    virtual bool initDeviceWithProvider(AppleARMIO *provider, IORegistryEntry *dtEntry);
++    virtual const char *getClockName(uint32_t index);
++    virtual uint64_t getClockFrequency(uint32_t index);
++    virtual uint64_t getClockFrequency(const char *name);
++    virtual uint64_t getClockFrequency(const OSSymbol *name);
++    virtual IOReturn enableDeviceClock(uint32_t index, uint32_t enable);
++    virtual IOReturn enableDevicePower(uint32_t enable, uint32_t *state, uint32_t flags);
++    virtual IOReturn enableDevicePinGroup(uint32_t group, uint32_t enable);
++    virtual IOReturn setDevicePowerState(DevicePowerState state, uint32_t flags);
++    virtual IOReturn enablePsdService(uint32_t a, uint32_t b, uint32_t c, uint32_t d);
++    virtual IOReturn resetPsdService(uint32_t a, uint32_t b);
++    virtual IOReturn getPsdServiceState(uint32_t *out, uint32_t a, uint32_t b);
++    virtual bool isDMACoherent(uint32_t index);
++    virtual void _RESERVEDAppleARMIODevice0();
++    virtual void _RESERVEDAppleARMIODevice1();
++    virtual void _RESERVEDAppleARMIODevice2();
++    virtual void _RESERVEDAppleARMIODevice3();
++};
++
++static_assert(sizeof(AppleARMIODevice) == 0x108, "AppleARMIODevice size mismatch");
++
++namespace {
++constexpr uint64_t kPvgGfxGpa   = 0x0a100000ULL;
++constexpr uint64_t kPvgIosfcGpa = 0x0a110000ULL;
++constexpr uint64_t kPvgCtrlGpa  = 0x0a120000ULL;
++constexpr uint64_t kPvgCtrlLen  = 0x00001000ULL;
++constexpr uint32_t kPvgMagic    = 0x50564731U; // 'PVG1'
++constexpr unsigned kMaxIrqs     = 4;
++
++struct PvgIrqPage {
++    volatile uint32_t magic;
++    volatile uint32_t version;
++    volatile uint32_t gfx_seq;
++    volatile uint32_t iosfc_seq;
++    volatile uint32_t gfx_last_vec;
++    volatile uint32_t iosfc_last_vec;
++};
++} // namespace
++
++class XnuPVGDevice : public AppleARMIODevice {
++    OSDeclareDefaultStructors(XnuPVGDevice)
++
++    const char       *fCompat = nullptr;
++    IOMemoryDescriptor *fMmioDesc = nullptr;
++    OSObject         *fIrqTarget[kMaxIrqs] = {};
++    IOInterruptAction fIrqHandler[kMaxIrqs] = {};
++    void             *fIrqRefCon[kMaxIrqs] = {};
++    volatile bool     fIrqEnabled[kMaxIrqs] = {};
++
++public:
++    bool initNub(const char *shortName, const char *compat, uint64_t mmioGpa, uint64_t mmioLen);
++    void free() override;
++
++    IOReturn getResources(void) override { return kIOReturnSuccess; }
++    bool compareName(OSString *name, OSString **matched = nullptr) const override;
++    IOMemoryMap *mapDeviceMemoryWithIndex(unsigned int index, IOOptionBits options = 0) override;
++
++    IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon = nullptr) override;
++    IOReturn unregisterInterrupt(int source) override;
++    IOReturn getInterruptType(int source, int *interruptType) override;
++    IOReturn enableInterrupt(int source) override;
++    IOReturn disableInterrupt(int source) override;
++    IOReturn causeInterrupt(int source) override;
++
++    bool isDMACoherent(uint32_t) override { return true; }
++
++    void deliverInterrupt(int source = 0);
++};
++
++class XnuPVG : public IOService {
++    OSDeclareDefaultStructors(XnuPVG)
++
++    IOMemoryDescriptor       *fCtrlDesc = nullptr;
++    IOMemoryMap              *fCtrlMap = nullptr;
++    IOBufferMemoryDescriptor *fIrqBuf = nullptr;
++    PvgIrqPage               *fIrqPage = nullptr;
++    XnuPVGDevice             *fIosfcNub = nullptr;
++    XnuPVGDevice             *fGfxNub = nullptr;
++    volatile bool             fRunning = false;
++
++    static void irqPollThread(void *arg, wait_result_t);
++    void pollLoop();
++
++public:
++    bool start(IOService *provider) override;
++    void stop(IOService *provider) override;
++};
++
++OSDefineMetaClassAndStructors(XnuPVGDevice, AppleARMIODevice)
++OSDefineMetaClassAndStructors(XnuPVG, IOService)
++
++bool XnuPVGDevice::initNub(const char *shortName, const char *compat, uint64_t mmioGpa, uint64_t mmioLen)
++{
++    if (!IOService::init())
++        return false;
++
++    memset(fAppleARMIODeviceStorage, 0, sizeof(fAppleARMIODeviceStorage));
++    fCompat = compat;
++    setName(shortName);
++
++    size_t clen = strlen(compat) + 1;
++    if (OSData *cd = OSData::withBytes(compat, (unsigned int)clen)) {
++        setProperty("compatible", cd);
++        setProperty("name", cd);
++        cd->release();
++    }
++    setProperty("IOName", compat);
++
++    fMmioDesc = IOMemoryDescriptor::withPhysicalAddress(mmioGpa, mmioLen, kIODirectionInOut);
++    if (!fMmioDesc)
++        return false;
++
++    const OSObject *objs[1] = { fMmioDesc };
++    OSArray *arr = OSArray::withObjects(objs, 1, 1);
++    if (!arr)
++        return false;
++    setDeviceMemory(arr);
++    arr->release();
++    return true;
++}
++
++void XnuPVGDevice::free()
++{
++    OSSafeReleaseNULL(fMmioDesc);
++    IOService::free();
++}
++
++bool XnuPVGDevice::compareName(OSString *name, OSString **matched) const
++{
++    if (name && fCompat && name->isEqualTo(fCompat)) {
++        if (matched)
++            *matched = OSString::withCString(fCompat);
++        return true;
++    }
++    return IOService::compareName(name, matched);
++}
++
++IOMemoryMap *XnuPVGDevice::mapDeviceMemoryWithIndex(unsigned int index, IOOptionBits options)
++{
++    // Force Device-nGnRnE (kIOMapInhibitCache) so MMIO accesses trap directly to host HVF.
++    IOOptionBits ioOpts = (options & ~static_cast<IOOptionBits>(kIOMapCacheMask)) | kIOMapInhibitCache;
++    return IOService::mapDeviceMemoryWithIndex(index, ioOpts);
++}
++
++IOReturn XnuPVGDevice::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon)
++{
++    if (source < 0 || static_cast<unsigned>(source) >= kMaxIrqs)
++        return kIOReturnNoResources;
++    if (fIrqHandler[source])
++        return kIOReturnNoResources;
++    fIrqTarget[source] = target;
++    fIrqRefCon[source] = refCon;
++    __atomic_store_n(&fIrqHandler[source], handler, __ATOMIC_RELEASE);
++    return kIOReturnSuccess;
++}
++
++IOReturn XnuPVGDevice::unregisterInterrupt(int source)
++{
++    if (source < 0 || static_cast<unsigned>(source) >= kMaxIrqs)
++        return kIOReturnNoResources;
++    __atomic_store_n(&fIrqEnabled[source], false, __ATOMIC_RELEASE);
++    __atomic_store_n(&fIrqHandler[source], nullptr, __ATOMIC_RELEASE);
++    fIrqTarget[source] = nullptr;
++    fIrqRefCon[source] = nullptr;
++    return kIOReturnSuccess;
++}
++
++IOReturn XnuPVGDevice::getInterruptType(int source, int *interruptType)
++{
++    if (source < 0 || static_cast<unsigned>(source) >= kMaxIrqs || !interruptType)
++        return kIOReturnNoResources;
++    *interruptType = kIOInterruptTypeEdge;
++    return kIOReturnSuccess;
++}
++
++IOReturn XnuPVGDevice::enableInterrupt(int source)
++{
++    if (source < 0 || static_cast<unsigned>(source) >= kMaxIrqs)
++        return kIOReturnNoResources;
++    __atomic_store_n(&fIrqEnabled[source], true, __ATOMIC_RELEASE);
++    return kIOReturnSuccess;
++}
++
++IOReturn XnuPVGDevice::disableInterrupt(int source)
++{
++    if (source < 0 || static_cast<unsigned>(source) >= kMaxIrqs)
++        return kIOReturnNoResources;
++    __atomic_store_n(&fIrqEnabled[source], false, __ATOMIC_RELEASE);
++    return kIOReturnSuccess;
++}
++
++IOReturn XnuPVGDevice::causeInterrupt(int source)
++{
++    deliverInterrupt(source);
++    return kIOReturnSuccess;
++}
++
++void XnuPVGDevice::deliverInterrupt(int source)
++{
++    if (source < 0 || static_cast<unsigned>(source) >= kMaxIrqs)
++        return;
++    if (!__atomic_load_n(&fIrqEnabled[source], __ATOMIC_ACQUIRE))
++        return;
++    IOInterruptAction fn = __atomic_load_n(&fIrqHandler[source], __ATOMIC_ACQUIRE);
++    if (fn)
++        fn(fIrqTarget[source], fIrqRefCon[source], this, source);
++}
++
++void XnuPVG::irqPollThread(void *arg, wait_result_t)
++{
++    static_cast<XnuPVG *>(arg)->pollLoop();
++}
++
++void XnuPVG::pollLoop()
++{
++    uint32_t lastGfx = 0;
++    uint32_t lastIosfc = 0;
++    unsigned idleTicks = 0;
++
++    while (__atomic_load_n(&fRunning, __ATOMIC_ACQUIRE)) {
++        bool fired = false;
++        if (fIrqPage) {
++            uint32_t curIosfc = __atomic_load_n(&fIrqPage->iosfc_seq, __ATOMIC_ACQUIRE);
++            if (curIosfc != lastIosfc) {
++                lastIosfc = curIosfc;
++                if (fIosfcNub)
++                    fIosfcNub->deliverInterrupt(0);
++                fired = true;
++            }
++            uint32_t curGfx = __atomic_load_n(&fIrqPage->gfx_seq, __ATOMIC_ACQUIRE);
++            if (curGfx != lastGfx) {
++                lastGfx = curGfx;
++                if (fGfxNub)
++                    fGfxNub->deliverInterrupt(0);
++                fired = true;
++            }
++        }
++        if (fired) {
++            idleTicks = 0;
++        } else {
++            if (idleTicks < 10000)
++                idleTicks++;
++            uint64_t deadline = 0;
++            clock_interval_to_deadline(idleTicks < 4000 ? 50 : 500, kMicrosecondScale, &deadline);
++            clock_delay_until(deadline);
++        }
++    }
++}
++
++bool XnuPVG::start(IOService *provider)
++{
++    if (!IOService::start(provider))
++        return false;
++
++    fCtrlDesc = IOMemoryDescriptor::withPhysicalAddress(kPvgCtrlGpa, kPvgCtrlLen, kIODirectionInOut);
++    fCtrlMap = fCtrlDesc ? fCtrlDesc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    if (!fCtrlMap) {
++        IOLog("XnuPVG: cannot map control BAR\n");
++        return false;
++    }
++
++    volatile uint32_t *ctrl = reinterpret_cast<volatile uint32_t *>(fCtrlMap->getVirtualAddress());
++    uint32_t magic = ctrl[0];
++    if (magic != kPvgMagic) {
++        IOLog("XnuPVG: host PVG bridge not enabled (magic=0x%x), staying idle\n", magic);
++        return true;
++    }
++
++    uint64_t gfxLen = ctrl[1] ? ctrl[1] : 0x4000ULL;
++    uint64_t iosfcLen = ctrl[2] ? ctrl[2] : 0x4000ULL;
++
++    // Reset host PVG devices in case this is a warm XNU restart inside Linux.
++    ctrl[3] = 1;
++
++    fIrqBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 16384, 0x00000ffffffff000ULL);
++    if (!fIrqBuf || fIrqBuf->prepare() != kIOReturnSuccess) {
++        IOLog("XnuPVG: failed to allocate contiguous IRQ shared page\n");
++        return false;
++    }
++    fIrqPage = static_cast<PvgIrqPage *>(fIrqBuf->getBytesNoCopy());
++    memset(fIrqPage, 0, 16384);
++
++    IOByteCount segLen = 0;
++    uint64_t irqGpa = fIrqBuf->getPhysicalSegment(0, &segLen);
++    ctrl[4] = static_cast<uint32_t>(irqGpa & 0xffffffffULL);
++    ctrl[5] = static_cast<uint32_t>(irqGpa >> 32);
++
++    // Wait briefly for IOSurfaceRoot so IOSurfaceParavirtMapperService finds it immediately.
++    if (OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot")) {
++        IOService *s = IOService::waitForMatchingService(m, 5ULL * 1000 * 1000 * 1000);
++        OSSafeReleaseNULL(s);
++        m->release();
++    }
++
++    __atomic_store_n(&fRunning, true, __ATOMIC_RELEASE);
++    thread_t th = THREAD_NULL;
++    if (kernel_thread_start(irqPollThread, this, &th) == KERN_SUCCESS)
++        thread_deallocate(th);
++
++    // 1. Publish paravirtualizedgraphics,iosurface first and wait for IOSurfaceParavirtMapperService.
++    fIosfcNub = OSTypeAlloc(XnuPVGDevice);
++    if (!fIosfcNub || !fIosfcNub->initNub("iosurface", "paravirtualizedgraphics,iosurface", kPvgIosfcGpa, iosfcLen) ||
++        !fIosfcNub->attach(this)) {
++        IOLog("XnuPVG: failed to publish iosurface nub\n");
++        OSSafeReleaseNULL(fIosfcNub);
++        return false;
++    }
++    fIosfcNub->registerService(kIOServiceSynchronous);
++
++    if (OSDictionary *m = IOService::serviceMatching("IOSurfaceParavirtMapperService")) {
++        IOService *s = IOService::waitForMatchingService(m, 5ULL * 1000 * 1000 * 1000);
++        IOLog("XnuPVG: IOSurfaceParavirtMapperService %s\n", s ? "ready" : "timed out");
++        OSSafeReleaseNULL(s);
++        m->release();
++    }
++
++    // 2. Publish paravirtualizedgraphics,gpu for AppleParavirtGPU.
++    fGfxNub = OSTypeAlloc(XnuPVGDevice);
++    if (!fGfxNub || !fGfxNub->initNub("gpu", "paravirtualizedgraphics,gpu", kPvgGfxGpa, gfxLen) ||
++        !fGfxNub->attach(this)) {
++        IOLog("XnuPVG: failed to publish gpu nub\n");
++        OSSafeReleaseNULL(fGfxNub);
++        return false;
++    }
++    fGfxNub->registerService();
++
++    IOLog("XnuPVG: published Apple ParavirtualizedGraphics nubs (gfx=0x%llx/0x%llx, iosfc=0x%llx/0x%llx, irqGPA=0x%llx)\n",
++          kPvgGfxGpa, gfxLen, kPvgIosfcGpa, iosfcLen, irqGpa);
++    return true;
++}
++
++void XnuPVG::stop(IOService *provider)
++{
++    __atomic_store_n(&fRunning, false, __ATOMIC_RELEASE);
++    IOSleep(5);
++    OSSafeReleaseNULL(fGfxNub);
++    OSSafeReleaseNULL(fIosfcNub);
++    if (fIrqBuf) {
++        fIrqBuf->complete();
++        OSSafeReleaseNULL(fIrqBuf);
++    }
++    OSSafeReleaseNULL(fCtrlMap);
++    OSSafeReleaseNULL(fCtrlDesc);
++    IOService::stop(provider);
++}
++
++extern "C" {
++kern_return_t native_kext_start(kmod_info_t *, void *) { return KERN_SUCCESS; }
++kern_return_t native_kext_stop(kmod_info_t *, void *) { return KERN_SUCCESS; }
++}
+diff --git a/kexts/XnuPVG/XnuPVG.json b/kexts/XnuPVG/XnuPVG.json
+new file mode 100644
+index 0000000..e15efd7
+--- /dev/null
++++ b/kexts/XnuPVG/XnuPVG.json
+@@ -0,0 +1,35 @@
++{
++  "name": "XnuPVG",
++  "bundle": "org.xnulinux.driver.XnuPVG",
++  "version": "1.0.0",
++  "objects": "objects.json",
++  "start": "_native_kext_start",
++  "stop": "_native_kext_stop",
++  "libraries": {
++    "com.apple.driver.AppleARMPlatform": "1.0.0",
++    "com.apple.kpi.bsd": "18.0.0",
++    "com.apple.kpi.iokit": "18.0.0",
++    "com.apple.kpi.libkern": "18.0.0",
++    "com.apple.kpi.mach": "18.0.0",
++    "com.apple.kpi.private": "18.0.0",
++    "com.apple.kpi.unsupported": "18.0.0"
++  },
++  "personalities": {
++    "XnuPVG": {
++      "CFBundleIdentifier": "org.xnulinux.driver.XnuPVG",
++      "IOClass": "XnuPVG",
++      "IOProviderClass": "IOResources",
++      "IOResourceMatch": "IOBSD",
++      "IOMatchCategory": "XnuPVG"
++    }
++  },
++  "vtable": {
++    "class": "XnuPVGDevice",
++    "base": "AppleARMIODevice",
++    "base_kext": "com.apple.driver.AppleARMPlatform",
++    "slots": 289,
++    "ignore_slots": [
++      16
++    ]
++  }
++}
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index b306cbd..09101af 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -123,7 +123,14 @@ done
+ # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
+ sudo systemctl stop xnudrmd 2>/dev/null || true
+ sudo systemctl reset-failed xnudrmd 2>/dev/null || true
+-if [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
++HOST_HAS_PVG=0
++[ -e /sys/firmware/devicetree/base/chosen/unxnu,pvg ] && HOST_HAS_PVG=1
++if { [ "$GPU" = pvg ] || { [ "$GPU" = auto ] && [ "$HOST_HAS_PVG" = 1 ]; }; } && [ -e /lib/firmware/xnu/kc-apple-pvg.bin ]; then
++  IMAGE=xnu/kc-apple-pvg.bin
++  GPU_MODEL="Apple Silicon Host Metal (ParavirtualizedGraphics)"
++  XNU_ARGS="$(echo "${XNU_ARGS:-}" | sed -E 's/(fb_dump_ms|vmm_present)=[0-9]*//g') fb_dump_ms=0 vmm_present=1"
++  echo "gpu: Apple ParavirtualizedGraphics host bridge active -> booting $IMAGE (16 KiB VM pages)"
++elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
+   make -s -C gpu/xnu-drm >/dev/null
+   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
+   sudo systemd-run -q --unit xnudrmd --collect -p Nice=-20 ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 6cab9a7..9a5f8d7 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -287,6 +287,10 @@ static const char *cmdline_16k = " vm_compression_limit=393216 linux64_vm16k=1";
+  * PAGE_RATIO 4): a quarter of the page faults of 4 KB pages; vm16k=0 gives 4 KB VM pages */
+ static int vm16k = 1;
+ module_param(vm16k, int, 0444);
++/* vmm_present=1: expose /defaults/vmm-present=<1> so kern.hv_vmm_present=1 and MobileGestalt IsVirtualDevice=true
++ * (required by QuartzCore/WindowServer on AppleParavirtGPU + AppleParavirtDisplay so IOMFBDisplay selects uncompressed BGRA/RGhA). */
++static int vmm_present;
++module_param(vmm_present, int, 0444);
+ 
+ 
+ /* Walk XNU's kernel tables (inside its contiguous DRAM) for va and log the descriptors. */
+@@ -1374,8 +1378,10 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 		adt_prop_u64(&a, "timebase-frequency", fki_counter_frequency());
+ 		adt_prop_u32(&a, "cluster-type", (ecpus >> c) & 1 ? 'E' : 'P');	/* the AMP scheduler wants E/M/P, not SMP */
+ 	}
+-	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
++	adt_node(&a, 1 + (vmm_present ? 1 : 0), 0);	/* /defaults: XNU looks these up without checking */
+ 	adt_prop_str(&a, "name", "defaults");
++	if (vmm_present)
++		adt_prop_u32(&a, "vmm-present", 1);
+ 	adt_node(&a, 4 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
+ 	adt_prop_str(&a, "name", "product");
+ 	/*

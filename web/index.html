@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="UnXNU Dual-Track Research Workbench: Browser Wasm64 arm64e XNU Emulator and Native krunkit + xnulinux + Virtio-GPU Venus 4K@120Hz Console">
-<title>UnXNU Workbench · Dual-Track Darwin arm64e (Wasm64 &amp; Native Venus 4K@120Hz)</title>
+<meta name="description" content="UnXNU Dual-Track Research Workbench: Browser Wasm64 arm64e XNU Emulator and Native krunkit + xnulinux + Virtio-GPU Venus 4K Console">
+<title>UnXNU Workbench · Dual-Track Darwin arm64e (Wasm64 &amp; Native Venus 4K)</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230c0f16' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M9 11l5 5-5 5M16 21h7' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
 <style>
   :root {
@@ -633,7 +633,7 @@
     </div>
 
     <div class="track-seg" role="group" aria-label="Execution Track">
-      <button id="track-native-btn" type="button" title="Track B: Native Apple Silicon krunkit + fki.ko/xnu.ko + Virtio-GPU Venus 4K@120Hz">
+      <button id="track-native-btn" type="button" title="Track B: Native Apple Silicon krunkit + fki.ko/xnu.ko + Virtio-GPU Venus 4K">
         Track B · Native Venus 4K
       </button>
       <button id="track-wasm-btn" type="button" title="Track A: Pure In-Browser Wasm64 kwemu arm64e + PAC Sandbox">
@@ -647,7 +647,7 @@
   <div class="controls">
     <select id="boot-target" aria-label="Boot Target">
       <optgroup label="Track B · Native Hardware (krunkit + xnulinux)">
-        <option value="2048">macOS 27 + Virtio-GPU Venus 4K@120Hz (No Tart)</option>
+        <option value="2048">macOS 27 + Virtio-GPU Venus 4K (No Tart)</option>
       </optgroup>
       <optgroup label="Track A · Browser Wasm64 (unkernel kwemu)">
         <option value="256" selected>Aqua WindowServer GUI (/bin/gui · Wasm64)</option>
@@ -856,11 +856,11 @@ function syncTrackChrome(bootMode) {
     document.getElementById("m-pfail").className = "v hi";
 
     document.getElementById("arch-heading").textContent = "Native Venus + Lavapipe Stack";
-    document.getElementById("arch-tag").textContent = "4K@120Hz";
+    document.getElementById("arch-tag").textContent = "4K";
     document.getElementById("arch-list").innerHTML = [
-      "<li><strong>Hypervisor-Free XNU Host:</strong> Runs <code>xnu-12377</code> inside arm64 Linux (<code>fki.ko</code> + <code>xnu.ko</code>) on <code>krunkit</code> with 8 vCPUs and 16 GiB dedicated CMA memory.</li>",
+      "<li><strong>Hosted XNU:</strong> Runs <code>xnu-12377</code> as a kernel module inside arm64 Linux (<code>fki.ko</code> + <code>xnu.ko</code>) on <code>krunkit</code> with 8 vCPUs and 16 GiB dedicated CMA memory.</li>",
       "<li><strong>Dual-Track Metal Bridge:</strong> Routes interactive Liquid Glass compositing (<code>WindowServer</code>) over <code>metal2vulkan</code> &rarr; <code>Venus</code> &rarr; host Apple GPU, while isolating background <code>IconServices</code> rasterizers on CPU <code>lavapipe</code>.</li>",
-      "<li><strong>4K@120Hz UXF2 Delta Scanout:</strong> Diffs <code>64&times;64</code> tiles in ARM64 NEON (<code>vld4q_u8</code>) and pushes only modified regions to the 2D swapchain canvas.</li>",
+      "<li><strong>UXF2 Delta Scanout:</strong> Diffs <code>64&times;64</code> tiles with <code>memcmp</code>, swizzles them in ARM64 NEON (<code>vld4q_u8</code>) and pushes only modified regions to the 2D swapchain canvas.</li>",
     ].join("");
   } else {
     document.getElementById("telemetry-heading").textContent = "Wasm64 + kwemu Telemetry";
@@ -1456,7 +1456,7 @@ function bootNativeXnuInBrowser(myId) {
   canvas.height = 2160;
   canvas.style.maxWidth = "100%";
   canvas.style.aspectRatio = "3840 / 2160";
-  tabGuiLabel.textContent = "Retina Display (3840×2160 · 120Hz)";
+  tabGuiLabel.textContent = "Retina Display (3840×2160)";
   ctx.fillStyle = "#06080d";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   document.getElementById("boot-ms").textContent = "Connecting to standalone stream…";
@@ -1510,7 +1510,7 @@ function bootNativeXnuInBrowser(myId) {
     }
   })();
 
-  // Loop 2: 120Hz UXF2 Dirty-Tile Delta Framebuffer Streamer
+  // Loop 2: UXF2 Dirty-Tile Delta Framebuffer Streamer
   (async () => {
     const frameTimes = [];
     const byteWindow = [];
@@ -1523,7 +1523,8 @@ function bootNativeXnuInBrowser(myId) {
           const seq = Number(fbResp.headers.get("X-FB-Seq") || 0);
           const w = Number(fbResp.headers.get("X-FB-Width") || 3840);
           const h = Number(fbResp.headers.get("X-FB-Height") || 2160);
-          const hz = Number(fbResp.headers.get("X-FB-Hz") || 120);
+          const hz = Number(fbResp.headers.get("X-FB-Hz") || 0);
+          const hzLabel = hz > 0 ? ` · ${hz}Hz mode` : "";
           const buf = await fbResp.arrayBuffer();
           if (myId !== bootRunId) break;
 
@@ -1544,7 +1545,7 @@ function bootNativeXnuInBrowser(myId) {
               canvas.width = uw;
               canvas.height = uh;
               canvas.style.aspectRatio = `${uw} / ${uh}`;
-              tabGuiLabel.textContent = `Retina Display (${uw}×${uh} · ${hz}Hz)`;
+              tabGuiLabel.textContent = `Retina Display (${uw}×${uh}${hzLabel})`;
               lastNativeImageData = new ImageData(uw, uh);
             }
 
@@ -1589,7 +1590,7 @@ function bootNativeXnuInBrowser(myId) {
               canvas.width = w;
               canvas.height = h;
               canvas.style.aspectRatio = `${w} / ${h}`;
-              tabGuiLabel.textContent = `Display (${w}×${h} · ${hz}Hz)`;
+              tabGuiLabel.textContent = `Display (${w}×${h}${hzLabel})`;
             }
             lastNativeImageData = new ImageData(new Uint8ClampedArray(buf), w, h);
             renderNativeFrameWithOverlay();
@@ -1611,7 +1612,7 @@ function bootNativeXnuInBrowser(myId) {
             document.getElementById("m-fbseq").textContent = seq.toLocaleString();
             document.getElementById("m-pfail").textContent = isKf ? `KF · ${mbps} MB/s` : `Δ${dirtyTiles} · ${mbps} MB/s`;
             streamPill.textContent = isKf ? "UXF2 · keyframe" : `UXF2 · Δ${dirtyTiles} tiles`;
-            document.getElementById("boot-ms").textContent = `${canvas.width}×${canvas.height}@${hz}Hz · ${fps > 0 ? fps + " fps · " : ""}#${seq}`;
+            document.getElementById("boot-ms").textContent = `${canvas.width}×${canvas.height}${hzLabel} · ${fps > 0 ? fps + " fps · " : ""}#${seq}`;
           }
         }
       } catch {}

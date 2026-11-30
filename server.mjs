@@ -126,7 +126,7 @@ const server = http.createServer((req, res) => {
             "X-FB-Seq": String(up.headers["x-fb-seq"] || "1"),
             "X-FB-Width": String(up.headers["x-fb-width"] || "3840"),
             "X-FB-Height": String(up.headers["x-fb-height"] || "2160"),
-            "X-FB-Hz": String(up.headers["x-fb-hz"] || "120"),
+            "X-FB-Hz": String(up.headers["x-fb-hz"] || "0"),
             "X-FB-Format": String(up.headers["x-fb-format"] || "rgba"),
           });
           res.end(up.body);

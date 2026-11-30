@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
-native-streamd.py — 4K@120Hz UXF2 Dirty-Tile HTTP/1.1 Frame + Input + Console Server
+native-streamd.py — UXF2 Dirty-Tile HTTP/1.1 Frame + Input + Console Server
 Runs inside the standalone krunkit arm64 Linux VM on 0.0.0.0:8788.
 """
 import ctypes
 import json
 import os
+import re
 import struct
 import subprocess
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -35,11 +37,13 @@ input_lock = threading.Lock()
 held_keys = {}
 
 DELTA_RING_MAX = 24
+DEFAULT_MODE_HZ = 120
+frame_times = deque()  # time.monotonic() of each published frame, guarded by frame_cond
 fb_state = {
     "seq": 0,
     "w": 3840,
     "h": 2160,
-    "hz": 120,
+    "hz": DEFAULT_MODE_HZ,
     "bgra": b"",
     "deltas": {},
 }
@@ -60,6 +64,20 @@ def read_str_file(path, default=""):
             return f.read().strip()
     except Exception:
         return default
+
+
+def mode_refresh_hz(bootargs):
+    """Refresh rate of the timing XnuDisplay publishes: boot-arg droidvm-display-hz (30-240), else 120."""
+    m = re.search(r"(?:^|\s)droidvm-display-hz=(0[xX][0-9a-fA-F]+|\d+)(?=\s|$)", bootargs)
+    hz = int(m.group(1), 0) if m else DEFAULT_MODE_HZ
+    return hz if 30 <= hz <= 240 else DEFAULT_MODE_HZ
+
+
+def measured_fps(now):
+    """Frames published in the last second (changed frames only). Call with frame_cond held."""
+    while frame_times and now - frame_times[0] > 1.0:
+        frame_times.popleft()
+    return len(frame_times)
 
 
 def fb_poller():
@@ -83,6 +101,7 @@ def fb_poller():
                 continue
             w = read_int_file("/sys/module/xnu/parameters/fb_width", 3840)
             h = read_int_file("/sys/module/xnu/parameters/fb_height", 2160)
+            fb_state["hz"] = mode_refresh_hz(read_str_file("/sys/module/xnu/parameters/bootargs"))
         want = w * h * 4
         if want <= 0 or st.st_size < want:
             continue
@@ -115,6 +134,8 @@ def fb_poller():
                 fb_state["deltas"].clear()
             seq = fb_state["seq"] + 1
             fb_state["seq"] = seq
+            frame_times.append(time.monotonic())
+            measured_fps(frame_times[-1])
             fb_state["w"] = w
             fb_state["h"] = h
             fb_state["bgra"] = bgra
@@ -192,6 +213,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 w = fb_state["w"]
                 h = fb_state["h"]
                 hz = fb_state["hz"]
+                fps = measured_fps(time.monotonic())
             with log_lock:
                 cur_log_seq = log_state["seq"]
                 new_logs = "".join(txt for s, txt in log_state["lines"] if s > log_since)
@@ -211,6 +233,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 "width": w,
                 "height": h,
                 "hz": hz,
+                "fps": fps,
                 "logOff": cur_log_seq,
                 "logDelta": new_logs,
             }).encode("utf-8")
@@ -358,5 +381,5 @@ if __name__ == "__main__":
     threading.Thread(target=dmesg_watcher, daemon=True).start()
     threading.Thread(target=key_watchdog, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), StreamHandler)
-    print(f"native-streamd UXF2 4K@120Hz listening on 0.0.0.0:{PORT}", flush=True)
+    print(f"native-streamd UXF2 listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()

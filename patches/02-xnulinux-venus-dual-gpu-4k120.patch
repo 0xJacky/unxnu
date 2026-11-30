@@ -153,10 +153,10 @@ index 0000000..16a23d7
 +    state->warn = false;
 +    if (unlikely(*iter % (1 << warn_order) == 0)) {
 diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
-index c9a2137..c95c917 100644
+index c9a2137..4db4fb5 100644
 --- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
 +++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
-@@ -3760,11 +3760,29 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
+@@ -3760,11 +3760,36 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
              useVenus = false;
              forcedBackend = true;
          } else {
@@ -169,12 +169,19 @@ index c9a2137..c95c917 100644
 +            // Background icon/asset/ML daemons (especially iconservicesagent's RenderBox SVG/icon
 +            // rasterizer) trigger GPU page-fault/hang resets on MoltenVK that collaterally kill
 +            // WindowServer's in-flight Liquid Glass command buffers as InnocentVictim. Keep those
-+            // background batch workers on isolated CPU lavapipe while all interactive GUI/apps
++            // background batch workers on isolated CPU lavapipe while interactive GUI/apps
 +            // (WindowServer, Dock, Finder, ControlCenter, Safari, etc.) run on hardware Venus.
++            //
++            // Spotlight draws the Apps grid's dynamic icons (Calendar's date) in its own process:
++            // RenderBox's uber_fragment fetches the framebuffer, which MoltenVK (no
++            // VK_EXT_rasterization_order_attachment_access) runs as storage images in the pixel
++            // interlock, and the icon comes out striped, differently each time. On lavapipe it is
++            // right; compositing Spotlight's window stays WindowServer's.
 +            bool preferLavapipe = prog && (
 +                strcmp(prog, "iconservicesagent") == 0 ||
 +                strcmp(prog, "com.apple.IconServicesAgent") == 0 ||
 +                strcmp(prog, "com.apple.dock.extra") == 0 ||
++                strcmp(prog, "Spotlight") == 0 ||
 +                strcmp(prog, "mediaanalysisd") == 0 ||
 +                strcmp(prog, "photoanalysisd") == 0 ||
 +                strcmp(prog, "WallpaperVideoExtension") == 0

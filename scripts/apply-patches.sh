@@ -23,7 +23,9 @@ apply_git_patch() {
 
 apply_git_patch "unkernel" "$ROOT_DIR/patches/01-unkernel-arm64e-pac-sv48.patch"
 apply_git_patch "xnulinux" "$ROOT_DIR/patches/02-xnulinux-venus-dual-gpu-4k120.patch"
+apply_git_patch "xnulinux" "$ROOT_DIR/patches/05-xnulinux-pvg-dual-track.patch"
 
 echo "[ok] Submodule patches applied."
 echo "Note: When building host virglrenderer + libkrun on macOS, apply:"
 echo "  patch -p1 < patches/03-virglrenderer-macos-venus-multiring-moltenvk.patch"
+echo "  patch -p1 < patches/04-libkrun-pvg-host-metal.patch"

@@ -1,0 +1,973 @@
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/devices/src/fdt/aarch64.rs b/src/devices/src/fdt/aarch64.rs
+--- a/src/devices/src/fdt/aarch64.rs	2026-11-06 20:08:54
++++ b/src/devices/src/fdt/aarch64.rs	2026-11-30 17:45:34
+@@ -214,6 +214,13 @@
+         )?;
+     }
+ 
++    if std::env::var("UNXNU_PVG")
++        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
++        .unwrap_or(false)
++    {
++        fdt.property_u32("unxnu,pvg", 1)?;
++    }
++
+     fdt.end_node(chosen_node)?;
+ 
+     Ok(())
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/devices/src/virtio/gpu/worker.rs b/src/devices/src/virtio/gpu/worker.rs
+--- a/src/devices/src/virtio/gpu/worker.rs	2026-11-06 20:08:54
++++ b/src/devices/src/virtio/gpu/worker.rs	2026-11-30 11:37:12
+@@ -91,6 +91,13 @@
+     }
+ 
+     fn work(mut self) {
++        #[cfg(target_os = "macos")]
++        unsafe {
++            extern "C" {
++                fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
++            }
++            let _ = pthread_set_qos_class_self_np(0x21, 0);
++        }
+         let mut virtio_gpu = VirtioGpu::new(
+             self.mem.clone(),
+             self.control_queue.clone(),
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/hvf/src/lib.rs b/src/hvf/src/lib.rs
+--- a/src/hvf/src/lib.rs	2026-11-06 20:08:54
++++ b/src/hvf/src/lib.rs	2026-11-30 11:37:11
+@@ -391,6 +391,11 @@
+         let cntfrq = 0u64;
+ 
+         let ret = unsafe {
++            extern "C" {
++                fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
++            }
++            // QOS_CLASS_USER_INTERACTIVE = 0x21 on Darwin
++            let _ = pthread_set_qos_class_self_np(0x21, 0);
+             hv_vcpu_create(
+                 &mut vcpuid,
+                 &vcpu_exit_ptr as *const _ as *mut *mut _,
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/vmm/build.rs b/src/vmm/build.rs
+--- a/src/vmm/build.rs	2026-11-06 20:08:54
++++ b/src/vmm/build.rs	2026-11-30 19:52:38
+@@ -14,5 +14,36 @@
+ 
+     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+         println!("cargo:rustc-link-lib=framework=Hypervisor");
++        println!("cargo:rustc-link-lib=framework=Foundation");
++        println!("cargo:rustc-link-lib=framework=CoreGraphics");
++        println!("cargo:rustc-link-lib=framework=Metal");
++        println!("cargo:rustc-link-lib=framework=ParavirtualizedGraphics");
++        println!("cargo:rustc-link-lib=framework=AppKit");
++
++        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
++        let out_dir = std::env::var("OUT_DIR").unwrap();
++        let src = format!("{manifest_dir}/src/macos/pvg_bridge.m");
++        let hdr = format!("{manifest_dir}/src/macos/pvg_bridge.h");
++        let obj = format!("{out_dir}/pvg_bridge.o");
++        let lib = format!("{out_dir}/libpvg_bridge.a");
++
++        println!("cargo:rerun-if-changed={src}");
++        println!("cargo:rerun-if-changed={hdr}");
++
++        let status = std::process::Command::new("/usr/bin/clang")
++            .args(["-fobjc-arc", "-O2", "-Wall", "-Wextra", "-c", &src, "-o", &obj])
++            .status()
++            .expect("failed to invoke /usr/bin/clang for pvg_bridge.m");
++        assert!(status.success(), "pvg_bridge.m compilation failed");
++
++        let _ = std::fs::remove_file(&lib);
++        let status = std::process::Command::new("/usr/bin/ar")
++            .args(["rcs", &lib, &obj])
++            .status()
++            .expect("failed to invoke /usr/bin/ar for libpvg_bridge.a");
++        assert!(status.success(), "libpvg_bridge.a archiving failed");
++
++        println!("cargo:rustc-link-search=native={out_dir}");
++        println!("cargo:rustc-link-lib=static=pvg_bridge");
+     }
+ }
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+--- a/src/vmm/src/builder.rs	2026-11-06 20:08:54
++++ b/src/vmm/src/builder.rs	2026-11-30 17:25:26
+@@ -946,6 +946,8 @@
+             event_manager,
+             _shutdown_efd,
+         )?;
++
++        crate::macos::pvg::attach_if_enabled(&guest_memory, &mut mmio_device_manager.bus);
+     }
+ 
+     #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/vmm/src/macos/mod.rs b/src/vmm/src/macos/mod.rs
+--- a/src/vmm/src/macos/mod.rs	2026-11-06 20:08:54
++++ b/src/vmm/src/macos/mod.rs	2026-11-30 17:25:24
+@@ -1,3 +1,5 @@
++#[cfg(target_arch = "aarch64")]
++pub mod pvg;
+ #[cfg(test)]
+ pub(crate) mod vm_map;
+ pub mod vstate;
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/vmm/src/macos/pvg.rs b/src/vmm/src/macos/pvg.rs
+--- a/src/vmm/src/macos/pvg.rs	1970-01-01 08:00:00
++++ b/src/vmm/src/macos/pvg.rs	2026-11-30 17:24:07
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: Apache-2.0
++// Rust BusDevice wrapper for macOS ParavirtualizedGraphics.framework MMIO bridge
++
++use std::ffi::CString;
++use std::os::raw::c_char;
++use std::sync::{Arc, Mutex};
++
++use devices::BusDevice;
++use vm_memory::{Address, GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
++
++pub const PVG_GFX_GPA: u64 = 0x0a10_0000;
++pub const PVG_GFX_LEN: u64 = 0x0001_0000;
++pub const PVG_IOSFC_GPA: u64 = 0x0a11_0000;
++pub const PVG_IOSFC_LEN: u64 = 0x0001_0000;
++pub const PVG_CTRL_GPA: u64 = 0x0a12_0000;
++pub const PVG_CTRL_LEN: u64 = 0x0000_1000;
++
++#[repr(C)]
++struct PvgRamRange {
++    gpa: u64,
++    len: u64,
++    hva: *mut u8,
++}
++
++#[repr(C)]
++struct PvgBridgeOpaque {
++    _priv: [u8; 0],
++}
++
++unsafe extern "C" {
++    fn pvg_bridge_create(
++        ranges: *const PvgRamRange,
++        num_ranges: usize,
++        shm_path: *const c_char,
++        modes_str: *const c_char,
++        spi_irq_hint: u32,
++    ) -> *mut PvgBridgeOpaque;
++    fn pvg_bridge_destroy(ctx: *mut PvgBridgeOpaque);
++
++    fn pvg_gfx_mmio_read(ctx: *mut PvgBridgeOpaque, offset: u64) -> u32;
++    fn pvg_gfx_mmio_write(ctx: *mut PvgBridgeOpaque, offset: u64, value: u32);
++
++    fn pvg_iosfc_mmio_read(ctx: *mut PvgBridgeOpaque, offset: u64) -> u64;
++    fn pvg_iosfc_mmio_write(ctx: *mut PvgBridgeOpaque, offset: u64, value: u64);
++
++    fn pvg_ctrl_mmio_read(ctx: *mut PvgBridgeOpaque, offset: u64) -> u32;
++    fn pvg_ctrl_mmio_write(ctx: *mut PvgBridgeOpaque, offset: u64, value: u32);
++}
++
++struct PvgHandle(*mut PvgBridgeOpaque);
++unsafe impl Send for PvgHandle {}
++unsafe impl Sync for PvgHandle {}
++
++impl Drop for PvgHandle {
++    fn drop(&mut self) {
++        if !self.0.is_null() {
++            unsafe { pvg_bridge_destroy(self.0) };
++            self.0 = std::ptr::null_mut();
++        }
++    }
++}
++
++pub struct PvgGfxBusDevice {
++    handle: Arc<PvgHandle>,
++}
++
++impl BusDevice for PvgGfxBusDevice {
++    fn read(&mut self, _vcpuid: u64, offset: u64, data: &mut [u8]) {
++        match data.len() {
++            4 => {
++                let v = unsafe { pvg_gfx_mmio_read(self.handle.0, offset) };
++                data.copy_from_slice(&v.to_le_bytes());
++            }
++            8 => {
++                let lo = unsafe { pvg_gfx_mmio_read(self.handle.0, offset) };
++                let hi = unsafe { pvg_gfx_mmio_read(self.handle.0, offset + 4) };
++                let v = (lo as u64) | ((hi as u64) << 32);
++                data.copy_from_slice(&v.to_le_bytes());
++            }
++            _ => data.fill(0),
++        }
++    }
++
++    fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
++        match data.len() {
++            4 => {
++                let v = u32::from_le_bytes(data.try_into().unwrap());
++                unsafe { pvg_gfx_mmio_write(self.handle.0, offset, v) };
++            }
++            8 => {
++                let v = u64::from_le_bytes(data.try_into().unwrap());
++                unsafe {
++                    pvg_gfx_mmio_write(self.handle.0, offset, v as u32);
++                    pvg_gfx_mmio_write(self.handle.0, offset + 4, (v >> 32) as u32);
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++pub struct PvgIosfcBusDevice {
++    handle: Arc<PvgHandle>,
++}
++
++impl BusDevice for PvgIosfcBusDevice {
++    fn read(&mut self, _vcpuid: u64, offset: u64, data: &mut [u8]) {
++        match data.len() {
++            8 => {
++                let v = unsafe { pvg_iosfc_mmio_read(self.handle.0, offset) };
++                data.copy_from_slice(&v.to_le_bytes());
++            }
++            4 => {
++                let v = unsafe { pvg_iosfc_mmio_read(self.handle.0, offset) } as u32;
++                data.copy_from_slice(&v.to_le_bytes());
++            }
++            _ => data.fill(0),
++        }
++    }
++
++    fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
++        match data.len() {
++            8 => {
++                let v = u64::from_le_bytes(data.try_into().unwrap());
++                unsafe { pvg_iosfc_mmio_write(self.handle.0, offset, v) };
++            }
++            4 => {
++                let v = u32::from_le_bytes(data.try_into().unwrap()) as u64;
++                unsafe { pvg_iosfc_mmio_write(self.handle.0, offset, v) };
++            }
++            _ => {}
++        }
++    }
++}
++
++pub struct PvgCtrlBusDevice {
++    handle: Arc<PvgHandle>,
++}
++
++impl BusDevice for PvgCtrlBusDevice {
++    fn read(&mut self, _vcpuid: u64, offset: u64, data: &mut [u8]) {
++        if data.len() == 4 {
++            let v = unsafe { pvg_ctrl_mmio_read(self.handle.0, offset) };
++            data.copy_from_slice(&v.to_le_bytes());
++        } else if data.len() == 8 {
++            let lo = unsafe { pvg_ctrl_mmio_read(self.handle.0, offset) };
++            let hi = unsafe { pvg_ctrl_mmio_read(self.handle.0, offset + 4) };
++            let v = (lo as u64) | ((hi as u64) << 32);
++            data.copy_from_slice(&v.to_le_bytes());
++        } else {
++            data.fill(0);
++        }
++    }
++
++    fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
++        if data.len() == 4 {
++            let v = u32::from_le_bytes(data.try_into().unwrap());
++            unsafe { pvg_ctrl_mmio_write(self.handle.0, offset, v) };
++        } else if data.len() == 8 {
++            let v = u64::from_le_bytes(data.try_into().unwrap());
++            unsafe {
++                pvg_ctrl_mmio_write(self.handle.0, offset, v as u32);
++                pvg_ctrl_mmio_write(self.handle.0, offset + 4, (v >> 32) as u32);
++            }
++        }
++    }
++}
++
++pub fn attach_if_enabled(guest_mem: &GuestMemoryMmap, bus: &mut devices::Bus) -> bool {
++    let enabled = std::env::var("UNXNU_PVG")
++        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
++        .unwrap_or(false);
++    if !enabled {
++        return false;
++    }
++
++    let mut ranges = Vec::new();
++    for region in guest_mem.iter() {
++        ranges.push(PvgRamRange {
++            gpa: region.start_addr().raw_value(),
++            len: region.len(),
++            hva: region.as_ptr(),
++        });
++    }
++
++    let shm_path = std::env::var("UNXNU_PVG_SHM").unwrap_or_else(|_| "/tmp/unxnu-pvg-fb.shm".to_string());
++    let modes_str = std::env::var("UNXNU_PVG_MODES").unwrap_or_default();
++    let shm_c = CString::new(shm_path).unwrap();
++    let modes_c = CString::new(modes_str).unwrap();
++
++    let raw = unsafe {
++        pvg_bridge_create(
++            ranges.as_ptr(),
++            ranges.len(),
++            shm_c.as_ptr(),
++            modes_c.as_ptr(),
++            0,
++        )
++    };
++    if raw.is_null() {
++        eprintln!("[pvg] ERROR: pvg_bridge_create returned NULL");
++        return false;
++    }
++
++    let handle = Arc::new(PvgHandle(raw));
++    let gfx = Arc::new(Mutex::new(PvgGfxBusDevice { handle: handle.clone() }));
++    let iosfc = Arc::new(Mutex::new(PvgIosfcBusDevice { handle: handle.clone() }));
++    let ctrl = Arc::new(Mutex::new(PvgCtrlBusDevice { handle }));
++
++    if let Err(e) = bus.insert(gfx, PVG_GFX_GPA, PVG_GFX_LEN) {
++        eprintln!("[pvg] ERROR inserting GFX MMIO: {e}");
++        return false;
++    }
++    if let Err(e) = bus.insert(iosfc, PVG_IOSFC_GPA, PVG_IOSFC_LEN) {
++        eprintln!("[pvg] ERROR inserting IOSFC MMIO: {e}");
++        return false;
++    }
++    if let Err(e) = bus.insert(ctrl, PVG_CTRL_GPA, PVG_CTRL_LEN) {
++        eprintln!("[pvg] ERROR inserting CTRL MMIO: {e}");
++        return false;
++    }
++
++    true
++}
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/vmm/src/macos/pvg_bridge.h b/src/vmm/src/macos/pvg_bridge.h
+--- a/src/vmm/src/macos/pvg_bridge.h	1970-01-01 08:00:00
++++ b/src/vmm/src/macos/pvg_bridge.h	2026-11-30 19:51:43
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef UNXNU_PVG_BRIDGE_H
++#define UNXNU_PVG_BRIDGE_H
++
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define PVG_CTRL_MAGIC       0x50564731U /* 'PVG1' */
++#define PVG_SHM_MAGIC        0x50564746U /* 'PVGF' */
++#define PVG_SHM_HEADER_BYTES 16384U
++#define PVG_MAX_WIDTH        3840U
++#define PVG_MAX_HEIGHT       2160U
++#define PVG_SHM_SLOTS        3U
++#define PVG_SLOT_BYTES       (PVG_MAX_WIDTH * PVG_MAX_HEIGHT * 4U)
++
++typedef struct pvg_ram_range {
++    uint64_t gpa;
++    uint64_t len;
++    void    *hva;
++} pvg_ram_range_t;
++
++typedef struct pvg_shm_header {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t active_slot;
++    uint64_t frame_seq;
++    uint64_t mode_seq;
++    uint32_t slot_bytes;
++    uint32_t num_slots;
++} pvg_shm_header_t;
++
++typedef struct pvg_irq_page {
++    volatile uint32_t magic;
++    volatile uint32_t version;
++    volatile uint32_t gfx_seq;
++    volatile uint32_t iosfc_seq;
++    volatile uint32_t gfx_last_vec;
++    volatile uint32_t iosfc_last_vec;
++} pvg_irq_page_t;
++
++typedef struct pvg_bridge pvg_bridge_t;
++
++pvg_bridge_t *pvg_bridge_create(const pvg_ram_range_t *ranges,
++                                size_t num_ranges,
++                                const char *shm_path,
++                                const char *modes_str,
++                                uint32_t spi_irq_hint);
++
++void pvg_bridge_destroy(pvg_bridge_t *ctx);
++
++uint32_t pvg_gfx_mmio_read(pvg_bridge_t *ctx, uint64_t offset);
++void     pvg_gfx_mmio_write(pvg_bridge_t *ctx, uint64_t offset, uint32_t value);
++
++uint64_t pvg_iosfc_mmio_read(pvg_bridge_t *ctx, uint64_t offset);
++void     pvg_iosfc_mmio_write(pvg_bridge_t *ctx, uint64_t offset, uint64_t value);
++
++uint32_t pvg_ctrl_mmio_read(pvg_bridge_t *ctx, uint64_t offset);
++void     pvg_ctrl_mmio_write(pvg_bridge_t *ctx, uint64_t offset, uint32_t value);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* UNXNU_PVG_BRIDGE_H */
+diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/vmm/src/macos/pvg_bridge.m b/src/vmm/src/macos/pvg_bridge.m
+--- a/src/vmm/src/macos/pvg_bridge.m	1970-01-01 08:00:00
++++ b/src/vmm/src/macos/pvg_bridge.m	2026-11-30 19:51:51
+@@ -0,0 +1,556 @@
++// SPDX-License-Identifier: Apache-2.0
++// macOS 27 ParavirtualizedGraphics.framework MMIO + Zero-Copy Shared Framebuffer Bridge for UnXNU / libkrun
++
++#import <Foundation/Foundation.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <Metal/Metal.h>
++#import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
++#import <Hypervisor/Hypervisor.h>
++#include <os/lock.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <dlfcn.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "pvg_bridge.h"
++
++typedef struct PGGuestPhysicalRange_s {
++    uint64_t physicalAddress;
++    uint64_t physicalLength;
++    void    *hostVirtualAddress;
++} PGGuestPhysicalRange_t;
++
++@interface PGMemoryMapDescriptor : NSObject
++- (instancetype)init;
++- (void)addRange:(PGGuestPhysicalRange_t)range;
++@end
++
++@interface PGDeviceDescriptor (UnXNUPVGPrivate)
++@property (readwrite, nonatomic, retain) PGMemoryMapDescriptor *memoryMapDescriptor;
++@property (readwrite, nonatomic) BOOL usingIOSurfaceMapper;
++@end
++
++typedef void (^PGDisplayCursorGlyphHandler2)(CGImageRef glyph, PGDisplayCoord_t hotSpot);
++
++@interface PGDisplayDescriptor (UnXNUPVGCursorPrivate)
++@property (readwrite, nonatomic, nullable, copy) PGDisplayCursorGlyphHandler2 cursorGlyphHandler2;
++@end
++
++typedef bool (^PGIOSurfaceRaiseInterrupt)(uint32_t vector);
++
++@interface PGIOSurfaceHostDeviceDescriptor : NSObject
++- (instancetype)init;
++@property (readwrite, nonatomic, retain) PGMemoryMapDescriptor *memoryMapDescriptor;
++@property (readwrite, nonatomic) uint64_t mmioLength;
++@property (readwrite, nonatomic, copy) PGIOSurfaceRaiseInterrupt raiseInterrupt;
++@end
++
++@interface PGIOSurfaceHostDevice : NSObject
++- (instancetype)initWithDescriptor:(PGIOSurfaceHostDeviceDescriptor *)desc;
++- (uint64_t)mmioReadAtOffset:(uint64_t)offset;
++- (void)mmioWriteAtOffset:(uint64_t)offset value:(uint64_t)value;
++- (void)reset;
++@end
++
++typedef hv_return_t (*hv_gic_set_spi_fn)(uint32_t intid, bool level);
++
++struct pvg_bridge {
++    id<MTLDevice>        mtl;
++    id<MTLCommandQueue>  mtlQueue;
++    id<PGDevice>         pgdev;
++    PGIOSurfaceHostDevice *iosfc;
++    id<PGDisplay>        pgdisp;
++    dispatch_queue_t     dispQueue;
++
++    pvg_ram_range_t     *ranges;
++    size_t               num_ranges;
++
++    uint64_t             gfx_mmio_len;
++    uint64_t             iosfc_mmio_len;
++
++    uint32_t             irq_gpa_lo;
++    uint32_t             irq_gpa_hi;
++    pvg_irq_page_t      *irq_page_hva; /* atomic pointer */
++
++    uint32_t             spi_irq_hint;
++    hv_gic_set_spi_fn    hv_set_spi;
++
++    int                  shm_fd;
++    size_t               shm_bytes;
++    void                *shm_ptr;
++    pvg_shm_header_t    *shm_hdr;
++    id<MTLBuffer>        shm_mtl_buf;
++
++    os_unfair_lock       render_lock;
++    uint32_t             cur_width;
++    uint32_t             cur_height;
++    id<MTLTexture>       frame_tex;
++    uint32_t             write_slot_idx;
++    volatile int32_t     in_flight_frames;
++    volatile int32_t     pending_frame;
++
++    bool                 draw_guest_cursor;
++    bool                 cursor_visible;
++    uint16_t             cursor_hot_x;
++    uint16_t             cursor_hot_y;
++    uint32_t             cursor_w;
++    uint32_t             cursor_h;
++    uint8_t             *cursor_bgra;
++};
++
++static void *pvg_gpa_to_hva(pvg_bridge_t *ctx, uint64_t gpa, uint64_t len) {
++    for (size_t i = 0; i < ctx->num_ranges; i++) {
++        uint64_t base = ctx->ranges[i].gpa;
++        uint64_t rlen = ctx->ranges[i].len;
++        if (gpa >= base && gpa + len <= base + rlen) {
++            return (uint8_t *)ctx->ranges[i].hva + (gpa - base);
++        }
++    }
++    return NULL;
++}
++
++static inline void pvg_pulse_spi(pvg_bridge_t *ctx) {
++    if (ctx->hv_set_spi && ctx->spi_irq_hint >= 32) {
++        ctx->hv_set_spi(ctx->spi_irq_hint, false);
++        ctx->hv_set_spi(ctx->spi_irq_hint, true);
++    }
++}
++
++static void pvg_on_gfx_irq(pvg_bridge_t *ctx, uint32_t vector) {
++    pvg_irq_page_t *page = __atomic_load_n(&ctx->irq_page_hva, __ATOMIC_ACQUIRE);
++    if (page) {
++        __atomic_store_n(&page->gfx_last_vec, vector, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&page->gfx_seq, 1U, __ATOMIC_RELEASE);
++    }
++    pvg_pulse_spi(ctx);
++}
++
++static void pvg_on_iosfc_irq(pvg_bridge_t *ctx, uint32_t vector) {
++    pvg_irq_page_t *page = __atomic_load_n(&ctx->irq_page_hva, __ATOMIC_ACQUIRE);
++    if (page) {
++        __atomic_store_n(&page->iosfc_last_vec, vector, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&page->iosfc_seq, 1U, __ATOMIC_RELEASE);
++    }
++    pvg_pulse_spi(ctx);
++}
++
++static void pvg_update_mode_locked(pvg_bridge_t *ctx, uint32_t width, uint32_t height) {
++    /* Guard against bogus sub-VGA cursor/placeholder surfaces (e.g. 128x128) ever hijacking display mode */
++    if (width < 640 || height < 480) {
++        return;
++    }
++    if (width > PVG_MAX_WIDTH) width = PVG_MAX_WIDTH;
++    if (height > PVG_MAX_HEIGHT) height = PVG_MAX_HEIGHT;
++    if (ctx->frame_tex && ctx->cur_width == width && ctx->cur_height == height) {
++        return;
++    }
++    ctx->cur_width = width;
++    ctx->cur_height = height;
++
++    MTLTextureDescriptor *td = [MTLTextureDescriptor
++        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                     width:width
++                                    height:height
++                                 mipmapped:NO];
++    NSUInteger minUsage = ctx->pgdisp ? ctx->pgdisp.minimumTextureUsage : MTLTextureUsageRenderTarget;
++    td.usage = minUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    td.storageMode = MTLStorageModePrivate;
++    ctx->frame_tex = [ctx->mtl newTextureWithDescriptor:td];
++
++    if (ctx->shm_hdr) {
++        __atomic_add_fetch(&ctx->shm_hdr->mode_seq, 1ULL, __ATOMIC_RELEASE);
++    }
++    fprintf(stderr, "[pvg] display mode active: %ux%u\n", width, height);
++}
++
++static void pvg_blend_cursor_locked(pvg_bridge_t *ctx, uint8_t *dst_bgra, uint32_t fw, uint32_t fh) {
++    if (!ctx->draw_guest_cursor || !ctx->cursor_visible || !ctx->cursor_bgra || !ctx->pgdisp) {
++        return;
++    }
++    PGDisplayCoord_t pos = ctx->pgdisp.cursorPosition;
++    if (pos.x == 0xffff || pos.y == 0xffff) {
++        return;
++    }
++    int32_t x0 = (int32_t)pos.x - (int32_t)ctx->cursor_hot_x;
++    int32_t y0 = (int32_t)pos.y - (int32_t)ctx->cursor_hot_y;
++    uint32_t cw = ctx->cursor_w;
++    uint32_t ch = ctx->cursor_h;
++    for (uint32_t cy = 0; cy < ch; cy++) {
++        int32_t dy = y0 + (int32_t)cy;
++        if (dy < 0 || (uint32_t)dy >= fh) continue;
++        const uint8_t *srow = ctx->cursor_bgra + (size_t)cy * cw * 4U;
++        uint8_t *drow = dst_bgra + ((size_t)dy * fw) * 4U;
++        for (uint32_t cx = 0; cx < cw; cx++) {
++            int32_t dx = x0 + (int32_t)cx;
++            if (dx < 0 || (uint32_t)dx >= fw) continue;
++            const uint8_t *sp = srow + cx * 4U;
++            uint8_t sa = sp[3];
++            if (sa == 0) continue;
++            uint8_t *dp = drow + (uint32_t)dx * 4U;
++            if (sa == 255) {
++                dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
++            } else {
++                uint32_t inv = 255U - sa;
++                dp[0] = (uint8_t)(sp[0] + ((dp[0] * inv + 127U) / 255U));
++                dp[1] = (uint8_t)(sp[1] + ((dp[1] * inv + 127U) / 255U));
++                dp[2] = (uint8_t)(sp[2] + ((dp[2] * inv + 127U) / 255U));
++                dp[3] = 255;
++            }
++        }
++    }
++}
++
++static void pvg_render_frame(pvg_bridge_t *ctx) {
++    if (__atomic_exchange_n(&ctx->in_flight_frames, 1, __ATOMIC_ACQ_REL) != 0) {
++        __atomic_store_n(&ctx->pending_frame, 1, __ATOMIC_RELEASE);
++        return;
++    }
++
++    os_unfair_lock_lock(&ctx->render_lock);
++    uint32_t w = ctx->cur_width;
++    uint32_t h = ctx->cur_height;
++    id<MTLTexture> tex = ctx->frame_tex;
++    uint32_t slot = ctx->write_slot_idx % PVG_SHM_SLOTS;
++    ctx->write_slot_idx = slot + 1U;
++    os_unfair_lock_unlock(&ctx->render_lock);
++
++    if (!tex || w < 640 || h < 480 || !ctx->shm_mtl_buf) {
++        __atomic_store_n(&ctx->in_flight_frames, 0, __ATOMIC_RELEASE);
++        return;
++    }
++
++    size_t slot_offset = (size_t)PVG_SHM_HEADER_BYTES + (size_t)slot * (size_t)PVG_SLOT_BYTES;
++
++    id<MTLCommandBuffer> cb = [ctx->mtlQueue commandBuffer];
++    MTLRegion region = MTLRegionMake2D(0, 0, w, h);
++    BOOL ok = [ctx->pgdisp encodeCurrentFrameToCommandBuffer:cb texture:tex region:region];
++    if (!ok) {
++        __atomic_store_n(&ctx->in_flight_frames, 0, __ATOMIC_RELEASE);
++        return;
++    }
++
++    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++    [blit copyFromTexture:tex
++              sourceSlice:0
++              sourceLevel:0
++             sourceOrigin:MTLOriginMake(0, 0, 0)
++               sourceSize:MTLSizeMake(w, h, 1)
++                 toBuffer:ctx->shm_mtl_buf
++        destinationOffset:slot_offset
++   destinationBytesPerRow:(NSUInteger)w * 4U
++ destinationBytesPerImage:(NSUInteger)w * (NSUInteger)h * 4U];
++    [blit endEncoding];
++
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
++        (void)completed;
++        if (ctx->shm_hdr && ctx->shm_ptr) {
++            if (ctx->draw_guest_cursor) {
++                os_unfair_lock_lock(&ctx->render_lock);
++                pvg_blend_cursor_locked(ctx, (uint8_t *)ctx->shm_ptr + slot_offset, w, h);
++                os_unfair_lock_unlock(&ctx->render_lock);
++            }
++            ctx->shm_hdr->width = w;
++            ctx->shm_hdr->height = h;
++            ctx->shm_hdr->stride = w * 4U;
++            __atomic_store_n(&ctx->shm_hdr->active_slot, slot, __ATOMIC_RELEASE);
++            __atomic_add_fetch(&ctx->shm_hdr->frame_seq, 1ULL, __ATOMIC_RELEASE);
++        }
++        __atomic_store_n(&ctx->in_flight_frames, 0, __ATOMIC_RELEASE);
++        if (__atomic_exchange_n(&ctx->pending_frame, 0, __ATOMIC_ACQ_REL) != 0 && ctx->dispQueue) {
++            dispatch_async(ctx->dispQueue, ^{
++                pvg_render_frame(ctx);
++            });
++        }
++    }];
++    [cb commit];
++}
++
++static NSArray<PGDisplayMode *> *pvg_parse_modes(const char *modes_str) {
++    NSMutableArray<PGDisplayMode *> *arr = [NSMutableArray array];
++    const char *spec = (modes_str && modes_str[0])
++        ? modes_str
++        : "3840x2160@120,2560x1440@120,1920x1080@120,3840x2160@60,2560x1440@60,1920x1080@60,1280x800@60";
++    char * copy = strdup(spec);
++    char *save = NULL;
++    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
++        unsigned w = 0, h = 0, hz = 60;
++        if (sscanf(tok, "%ux%u@%u", &w, &h, &hz) >= 2 && w > 0 && h > 0 && w <= 7680 && h <= 4320) {
++            PGDisplayCoord_t c = { (uint16_t)w, (uint16_t)h };
++            PGDisplayMode *m = [[PGDisplayMode alloc] initWithSizeInPixels:c refreshRateInHz:(double)hz];
++            if (m) [arr addObject:m];
++        }
++    }
++    free(copy);
++    return arr;
++}
++
++pvg_bridge_t *pvg_bridge_create(const pvg_ram_range_t *ranges,
++                                size_t num_ranges,
++                                const char *shm_path,
++                                const char *modes_str,
++                                uint32_t spi_irq_hint) {
++    @autoreleasepool {
++        pvg_bridge_t *ctx = calloc(1, sizeof(pvg_bridge_t));
++        if (!ctx) return NULL;
++
++        ctx->render_lock = OS_UNFAIR_LOCK_INIT;
++        ctx->shm_fd = -1;
++        ctx->spi_irq_hint = spi_irq_hint;
++        ctx->hv_set_spi = (hv_gic_set_spi_fn)dlsym(RTLD_DEFAULT, "hv_gic_set_spi");
++
++        if (num_ranges > 0 && ranges) {
++            ctx->ranges = calloc(num_ranges, sizeof(pvg_ram_range_t));
++            memcpy(ctx->ranges, ranges, num_ranges * sizeof(pvg_ram_range_t));
++            ctx->num_ranges = num_ranges;
++        }
++
++        ctx->mtl = MTLCreateSystemDefaultDevice();
++        if (!ctx->mtl) {
++            fprintf(stderr, "[pvg] MTLCreateSystemDefaultDevice failed\n");
++            free(ctx->ranges);
++            free(ctx);
++            return NULL;
++        }
++        ctx->mtlQueue = [ctx->mtl newCommandQueue];
++
++        /* Map triple-buffered zero-copy shared framebuffer file (16 KiB aligned for Metal NoCopy) */
++        const char *draw_cur_env = getenv("UNXNU_PVG_DRAW_CURSOR");
++        ctx->draw_guest_cursor = (draw_cur_env && draw_cur_env[0] == '1');
++        ctx->cursor_visible = true;
++
++        const char *path = (shm_path && shm_path[0]) ? shm_path : "/tmp/unxnu-pvg-fb.shm";
++        size_t raw_bytes = (size_t)PVG_SHM_HEADER_BYTES + (size_t)PVG_SHM_SLOTS * (size_t)PVG_SLOT_BYTES;
++        ctx->shm_bytes = (raw_bytes + 16383ULL) & ~16383ULL;
++        ctx->shm_fd = open(path, O_CREAT | O_RDWR, 0644);
++        if (ctx->shm_fd >= 0) {
++            (void)ftruncate(ctx->shm_fd, (off_t)ctx->shm_bytes);
++            void *p = mmap(NULL, ctx->shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->shm_fd, 0);
++            if (p != MAP_FAILED) {
++                ctx->shm_ptr = p;
++                ctx->shm_hdr = (pvg_shm_header_t *)p;
++                memset(ctx->shm_hdr, 0, sizeof(pvg_shm_header_t));
++                ctx->shm_hdr->magic = PVG_SHM_MAGIC;
++                ctx->shm_hdr->version = 2;
++                ctx->shm_hdr->slot_bytes = PVG_SLOT_BYTES;
++                ctx->shm_hdr->num_slots = PVG_SHM_SLOTS;
++                ctx->shm_mtl_buf = [ctx->mtl newBufferWithBytesNoCopy:p
++                                                               length:ctx->shm_bytes
++                                                              options:MTLResourceStorageModeShared
++                                                          deallocator:nil];
++            }
++        }
++
++        PGMemoryMapDescriptor *memMap = [[PGMemoryMapDescriptor alloc] init];
++        for (size_t i = 0; i < num_ranges; i++) {
++            PGGuestPhysicalRange_t r = {
++                .physicalAddress = ranges[i].gpa,
++                .physicalLength = ranges[i].len,
++                .hostVirtualAddress = ranges[i].hva,
++            };
++            [memMap addRange:r];
++            fprintf(stderr, "[pvg] mapped GPA [0x%llx .. 0x%llx) -> HVA %p\n",
++                    (unsigned long long)r.physicalAddress,
++                    (unsigned long long)(r.physicalAddress + r.physicalLength),
++                    r.hostVirtualAddress);
++        }
++
++        pvg_bridge_t *weakCtx = ctx;
++        PGIOSurfaceHostDeviceDescriptor *iosfcDesc = [[PGIOSurfaceHostDeviceDescriptor alloc] init];
++        iosfcDesc.memoryMapDescriptor = memMap;
++        ctx->iosfc_mmio_len = iosfcDesc.mmioLength ? iosfcDesc.mmioLength : 0x4000ULL;
++        iosfcDesc.raiseInterrupt = ^bool(uint32_t vector) {
++            pvg_on_iosfc_irq(weakCtx, vector);
++            return true;
++        };
++        ctx->iosfc = [[PGIOSurfaceHostDevice alloc] initWithDescriptor:iosfcDesc];
++
++        PGDeviceDescriptor *devDesc = [[PGDeviceDescriptor alloc] init];
++        devDesc.device = ctx->mtl;
++        devDesc.usingIOSurfaceMapper = YES;
++        devDesc.memoryMapDescriptor = memMap;
++        devDesc.displayPortCount = 1;
++        ctx->gfx_mmio_len = devDesc.mmioLength ? devDesc.mmioLength : 0x4000ULL;
++        devDesc.raiseInterrupt = ^(uint32_t vector) {
++            pvg_on_gfx_irq(weakCtx, vector);
++        };
++        ctx->pgdev = PGCreateDeviceWithDescriptor(devDesc);
++        if (!ctx->pgdev || !ctx->iosfc) {
++            fprintf(stderr, "[pvg] failed to create PGDevice (%p) or PGIOSurfaceHostDevice (%p)\n",
++                    ctx->pgdev, ctx->iosfc);
++            pvg_bridge_destroy(ctx);
++            return NULL;
++        }
++
++        ctx->dispQueue = dispatch_queue_create("org.unxnu.pvg.display", DISPATCH_QUEUE_SERIAL);
++        PGDisplayDescriptor *dispDesc = [[PGDisplayDescriptor alloc] init];
++        dispDesc.name = @"Apple PVG";
++        dispDesc.sizeInMillimeters = NSMakeSize(597.0, 336.0);
++        dispDesc.queue = ctx->dispQueue;
++        dispDesc.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels, OSType pixelFormat) {
++            (void)pixelFormat;
++            os_unfair_lock_lock(&weakCtx->render_lock);
++            pvg_update_mode_locked(weakCtx, sizeInPixels.x, sizeInPixels.y);
++            os_unfair_lock_unlock(&weakCtx->render_lock);
++        };
++        dispDesc.newFrameEventHandler = ^(void) {
++            pvg_render_frame(weakCtx);
++        };
++        /*
++         * Register macOS 27's cursorGlyphHandler2 + cursorShowHandler + cursorMoveHandler!
++         * Without cursorGlyphHandler2, _PGDisplayNub advertises maxCursorWidth=0 and macOS 27's
++         * AppleParavirtDisplay submits its 128x128 cursor IOSurface through _presentMappedSurface:,
++         * causing PGDisplay to flip-flop the main display mode between 3840x2160 and 128x128!
++         */
++        if ([dispDesc respondsToSelector:@selector(setCursorGlyphHandler2:)]) {
++            dispDesc.cursorGlyphHandler2 = ^(CGImageRef glyph, PGDisplayCoord_t hotSpot) {
++                if (!glyph) return;
++                uint32_t cw = (uint32_t)CGImageGetWidth(glyph);
++                uint32_t ch = (uint32_t)CGImageGetHeight(glyph);
++                if (cw == 0 || ch == 0 || cw > 256 || ch > 256) return;
++                uint8_t *buf = calloc((size_t)cw * ch, 4U);
++                if (!buf) return;
++                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
++                CGContextRef bctx = CGBitmapContextCreate(
++                    buf, cw, ch, 8, (size_t)cw * 4U, cs,
++                    (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little);
++                CGColorSpaceRelease(cs);
++                if (bctx) {
++                    CGContextDrawImage(bctx, CGRectMake(0, 0, cw, ch), glyph);
++                    CGContextRelease(bctx);
++                }
++                os_unfair_lock_lock(&weakCtx->render_lock);
++                free(weakCtx->cursor_bgra);
++                weakCtx->cursor_bgra = buf;
++                weakCtx->cursor_w = cw;
++                weakCtx->cursor_h = ch;
++                weakCtx->cursor_hot_x = hotSpot.x;
++                weakCtx->cursor_hot_y = hotSpot.y;
++                os_unfair_lock_unlock(&weakCtx->render_lock);
++                if (weakCtx->draw_guest_cursor) {
++                    pvg_render_frame(weakCtx);
++                }
++            };
++        }
++        dispDesc.cursorShowHandler = ^(BOOL show) {
++            os_unfair_lock_lock(&weakCtx->render_lock);
++            weakCtx->cursor_visible = (bool)show;
++            os_unfair_lock_unlock(&weakCtx->render_lock);
++            if (weakCtx->draw_guest_cursor) {
++                pvg_render_frame(weakCtx);
++            }
++        };
++        dispDesc.cursorMoveHandler = ^(void) {
++            if (weakCtx->draw_guest_cursor) {
++                pvg_render_frame(weakCtx);
++            }
++        };
++
++        ctx->pgdisp = [ctx->pgdev newDisplayWithDescriptor:dispDesc port:0 serialNum:0x554E5831U];
++        ctx->pgdisp.modeList = pvg_parse_modes(modes_str);
++
++        fprintf(stderr, "[pvg] Apple ParavirtualizedGraphics initialized on %s (shm=%s)\n",
++                ctx->mtl.name.UTF8String, path);
++        return ctx;
++    }
++}
++
++void pvg_bridge_destroy(pvg_bridge_t *ctx) {
++    if (!ctx) return;
++    @autoreleasepool {
++        __atomic_store_n(&ctx->irq_page_hva, NULL, __ATOMIC_RELEASE);
++        ctx->pgdisp = nil;
++        if (ctx->pgdev) [ctx->pgdev stop];
++        ctx->pgdev = nil;
++        ctx->iosfc = nil;
++        ctx->frame_tex = nil;
++        ctx->shm_mtl_buf = nil;
++        ctx->mtlQueue = nil;
++        ctx->mtl = nil;
++        if (ctx->shm_ptr && ctx->shm_ptr != MAP_FAILED) {
++            munmap(ctx->shm_ptr, ctx->shm_bytes);
++        }
++        if (ctx->shm_fd >= 0) close(ctx->shm_fd);
++        free(ctx->cursor_bgra);
++        free(ctx->ranges);
++        free(ctx);
++    }
++}
++
++uint32_t pvg_gfx_mmio_read(pvg_bridge_t *ctx, uint64_t offset) {
++    @autoreleasepool {
++        return [ctx->pgdev mmioReadAtOffset:(size_t)offset];
++    }
++}
++
++void pvg_gfx_mmio_write(pvg_bridge_t *ctx, uint64_t offset, uint32_t value) {
++    @autoreleasepool {
++        [ctx->pgdev mmioWriteAtOffset:(size_t)offset value:value];
++    }
++}
++
++uint64_t pvg_iosfc_mmio_read(pvg_bridge_t *ctx, uint64_t offset) {
++    @autoreleasepool {
++        return [ctx->iosfc mmioReadAtOffset:offset];
++    }
++}
++
++void pvg_iosfc_mmio_write(pvg_bridge_t *ctx, uint64_t offset, uint64_t value) {
++    @autoreleasepool {
++        [ctx->iosfc mmioWriteAtOffset:offset value:value];
++    }
++}
++
++uint32_t pvg_ctrl_mmio_read(pvg_bridge_t *ctx, uint64_t offset) {
++    switch (offset) {
++    case 0x00: return PVG_CTRL_MAGIC;
++    case 0x04: return (uint32_t)ctx->gfx_mmio_len;
++    case 0x08: return (uint32_t)ctx->iosfc_mmio_len;
++    case 0x10: return ctx->irq_gpa_lo;
++    case 0x14: return ctx->irq_gpa_hi;
++    default:   return 0;
++    }
++}
++
++void pvg_ctrl_mmio_write(pvg_bridge_t *ctx, uint64_t offset, uint32_t value) {
++    @autoreleasepool {
++        switch (offset) {
++        case 0x0c:
++            if (value == 1) {
++                __atomic_store_n(&ctx->irq_page_hva, NULL, __ATOMIC_RELEASE);
++                [ctx->pgdev reset];
++                [ctx->iosfc reset];
++                fprintf(stderr, "[pvg] guest requested PVG reset\n");
++            }
++            break;
++        case 0x10:
++            ctx->irq_gpa_lo = value;
++            break;
++        case 0x14: {
++            ctx->irq_gpa_hi = value;
++            uint64_t gpa = ((uint64_t)ctx->irq_gpa_hi << 32) | (uint64_t)ctx->irq_gpa_lo;
++            if (gpa == 0) {
++                __atomic_store_n(&ctx->irq_page_hva, NULL, __ATOMIC_RELEASE);
++            } else {
++                pvg_irq_page_t *hva = (pvg_irq_page_t *)pvg_gpa_to_hva(ctx, gpa, sizeof(pvg_irq_page_t));
++                if (hva) {
++                    hva->magic = 0x50564749U;
++                    hva->version = 1;
++                    __atomic_store_n(&ctx->irq_page_hva, hva, __ATOMIC_RELEASE);
++                    fprintf(stderr, "[pvg] registered shared IRQ page GPA=0x%llx -> HVA=%p\n",
++                            (unsigned long long)gpa, hva);
++                } else {
++                    fprintf(stderr, "[pvg] WARNING: IRQ page GPA 0x%llx outside mapped RAM!\n",
++                            (unsigned long long)gpa);
++                }
++            }
++            break;
++        }
++        default:
++            break;
++        }
++    }
++}
