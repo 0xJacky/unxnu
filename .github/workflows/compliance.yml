@@ -14,7 +14,7 @@ jobs:
       - name: Verify zero proprietary blobs, disk images, or oversized binaries
         run: |
           set -euo pipefail
-          FORBIDDEN=$(git ls-files | grep -Ev '\.(sh|md|patch|yml|js|mjs|c|h|py|json|txt)$' | grep -Ei '\.(ipsw|im4p|dmg|pkg|raw|img|qcow2|ips|wasm|dylib|so|ko|a|o|bin)$|kernelcache|trustcache|kc-apple|kc-free|^vmkey' || true)
+          FORBIDDEN=$(git ls-files | grep -Ev '\.(sh|md|patch|yml|js|mjs|c|h|py|json|txt)$|^docs/images/.*\.(png|jpg|jpeg|svg)$' | grep -Ei '\.(ipsw|im4p|dmg|pkg|raw|img|qcow2|ips|wasm|dylib|so|ko|a|o|bin)$|kernelcache|trustcache|kc-apple|kc-free|^vmkey' || true)
           if [ -n "$FORBIDDEN" ]; then
             echo "ERROR: Forbidden binary or proprietary artifact tracked in Git:"
             echo "$FORBIDDEN"

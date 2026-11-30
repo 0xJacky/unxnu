@@ -9,6 +9,15 @@ UnXNU pairs two complementary execution tracks behind a single zero-dependency W
 2. **Track B · Native Apple Silicon `krunkit` + `xnulinux` + Dual-Backend GPU (`4K@120Hz`)**
    Builds on [`AFK-surf/xnulinux`](https://github.com/AFK-surf/xnulinux) (`fki.ko` + `xnu.ko`) inside a standalone `krunkit` VM (no Tart dependency), routing interactive `WindowServer` Liquid Glass compositing over `metal2vulkan` -> **Virtio-GPU Venus** -> host Apple Silicon Metal GPU at **`3840×2160 @ 120Hz` (2× Retina HiDPI)**, streamed to the browser via an ARM64 NEON `64×64` dirty-tile delta protocol (`UXF2`).
 
+![Track A: In-Browser Wasm64 Sandbox (kwemu arm64e + FEAT_PAuth + Sv48)](docs/images/workbench-track-a-wasm64.png)
+*Track A (`?target=256`): Pure in-browser `Wasm64` execution of `arm64e` Mach-O kernel & userland inside `kwemu` (`Cold Boot: 160.5 ms`, live `FEAT_PAuth` pointer signing/authentication & forgery trap verification, `Sv48` CoW `fork()`, zero Apple code).*
+
+![Track B: Native 3840x2160@120Hz Virtio-GPU Venus + macOS 27 Retina Desktop](docs/images/workbench-track-b-4k120.jpg)
+*Track B (`?target=2048`): Standalone `krunkit` + `fki.ko`/`xnu.ko` (`8 vCPU`, `16 GiB` CMA carve-out) driving hardware-accelerated Virtio-GPU Venus on Apple M5 Pro at `3840×2160 @ 120Hz` (2× Retina HiDPI) over `UXF2` NEON dirty-tile streaming.*
+
+![Before vs After: MoltenVK Pixel Interlock Shader Defect & Dual-Backend Fix](docs/images/shader-interlock-before-after.jpg)
+*Diagnosing & resolving MoltenVK's `InterlockedBoundBuffersUnordered` (`[[raster_order_group(0)]]`) defect in layered `.icon` compositing: **Left** shows `8×4` SIMD vertical comb stripes (`Books`, `FaceTime`) and `16×16` NaN blocks (`Mail`) when Descriptor Set `0` is bound as a Metal Argument Buffer; **Right** shows 100% pixel-ordered rendering after isolating `iconservicesagent` & `com.apple.dock.extra` onto CPU `lavapipe` while keeping `WindowServer` on hardware `Venus`.*
+
 ---
 
 ## Key Research Contributions & Patches
