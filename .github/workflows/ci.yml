@@ -59,12 +59,6 @@ jobs:
           mkdir -p tools
           curl -fLsS https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz | tar -xJ -C tools
 
-      - name: Install Homebrew LLVM (wasm64 clang + wasm-ld)
-        run: |
-          if [ ! -x /opt/homebrew/opt/llvm/bin/clang ] || { [ ! -x /opt/homebrew/opt/lld/bin/wasm-ld ] && [ ! -x /opt/homebrew/bin/wasm-ld ]; }; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install llvm lld
-          fi
-
       - name: Apply submodule research patches
         run: ./scripts/apply-patches.sh
 
@@ -74,16 +68,7 @@ jobs:
 
       - name: Build Track A unxnu.wasm + arm64e Mach-O kernel & userland
         run: |
-          WASMLD_BIN="/opt/homebrew/bin/wasm-ld"
-          if [ ! -x "$WASMLD_BIN" ] && [ -x "/opt/homebrew/opt/lld/bin/wasm-ld" ]; then
-            WASMLD_BIN="/opt/homebrew/opt/lld/bin/wasm-ld"
-          elif [ ! -x "$WASMLD_BIN" ] && [ -x "/opt/homebrew/opt/llvm/bin/wasm-ld" ]; then
-            WASMLD_BIN="/opt/homebrew/opt/llvm/bin/wasm-ld"
-          fi
-          ZIG="$PWD/tools/zig-aarch64-macos-0.16.0/zig" \
-          WCLANG="/opt/homebrew/opt/llvm/bin/clang" \
-          WASMLD="$WASMLD_BIN" \
-          ./build.sh
+          ZIG="$PWD/tools/zig-aarch64-macos-0.16.0/zig" ./build.sh
 
       - name: Run full macOS arm64 test suite (NEON UXF2, Wasm64 PAC/CoW, XnuPVG, PVG Bridge)
         run: |

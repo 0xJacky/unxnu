@@ -9,22 +9,43 @@ cd "$(dirname "$0")"
 mkdir -p dist/rootfs
 
 ZIG="${ZIG:-$PWD/tools/zig-aarch64-macos-0.16.0/zig}"
-WCLANG="${WCLANG:-/opt/homebrew/opt/llvm/bin/clang}"
-WASMLD="${WASMLD:-/opt/homebrew/bin/wasm-ld}"
+WTARGET="wasm64-unknown-unknown"
+if [ -n "${WCLANG:-}" ]; then
+  WCLANG_CMD=("$WCLANG")
+elif [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
+  WCLANG_CMD=(/opt/homebrew/opt/llvm/bin/clang)
+else
+  WCLANG_CMD=("$ZIG" cc)
+  WTARGET="wasm64-freestanding"
+fi
+if [ -n "${WASMLD:-}" ]; then
+  WASMLD_CMD=("$WASMLD")
+elif [ -x /opt/homebrew/bin/wasm-ld ]; then
+  WASMLD_CMD=(/opt/homebrew/bin/wasm-ld)
+elif [ -x /opt/homebrew/opt/lld/bin/wasm-ld ]; then
+  WASMLD_CMD=(/opt/homebrew/opt/lld/bin/wasm-ld)
+else
+  WASMLD_CMD=("$ZIG" wasm-ld)
+fi
 
 echo "[1/3] Building kwemu (wasm64 + arm64e PAC + TTBR1)..."
 (cd unkernel && "$ZIG" build)
 
 echo "[2/3] Building unxnu.wasm (wasm64 kernel + FKI_CAP_EL0 host + xnulinux loader)..."
-WFLAGS=(--target=wasm64-unknown-unknown -O2 -ffreestanding -fno-builtin -fno-stack-protector -mbulk-memory -msign-ext -mnontrapping-fptoint -mmutable-globals)
-"$WCLANG" "${WFLAGS[@]}" -c src/unxnu_kernel.c -o dist/unxnu_kernel.o
-"$WCLANG" "${WFLAGS[@]}" -c src/fki_wasm_host.c -o dist/fki_wasm_host.o
-"$WCLANG" "${WFLAGS[@]}" -I xnulinux/xnu-ko -c xnulinux/xnu-ko/adt.c -o dist/adt.o
-"$WASMLD" -mwasm64 --no-entry --export-dynamic --allow-undefined --initial-memory=1040187392 -z stack-size=2097152 \
+WFLAGS=("--target=$WTARGET" -O2 -ffreestanding -fno-builtin -fno-stack-protector -mbulk-memory -msign-ext -mnontrapping-fptoint -mmutable-globals)
+"${WCLANG_CMD[@]}" "${WFLAGS[@]}" -c src/unxnu_kernel.c -o dist/unxnu_kernel.o
+"${WCLANG_CMD[@]}" "${WFLAGS[@]}" -c src/fki_wasm_host.c -o dist/fki_wasm_host.o
+"${WCLANG_CMD[@]}" "${WFLAGS[@]}" -I xnulinux/xnu-ko -c xnulinux/xnu-ko/adt.c -o dist/adt.o
+"${WASMLD_CMD[@]}" -mwasm64 --no-entry --export-dynamic --allow-undefined --initial-memory=1040187392 -z stack-size=2097152 \
     dist/unxnu_kernel.o dist/fki_wasm_host.o dist/adt.o unkernel/zig-out/lib/libkwemu.a -o dist/unxnu.wasm
 
 echo "[3/3] Building real Apple arm64e Mach-O kernel & Darwin userland..."
-UFLAGS=(-arch arm64e -O2 -static -nostdlib -fno-builtin -fno-stack-protector -Wl,-e,__start -Wl,-fixup_chains)
+# Xcode 16 (macOS 15) requires -fixup_chains_section with -static; Xcode 26+ accepts both.
+FIXUP_FLAG="-Wl,-fixup_chains_section"
+if ! /usr/bin/clang -arch arm64e -static -nostdlib -Wl,-e,__start "$FIXUP_FLAG" -x c - -o /dev/null <<< 'void _start(void){}' 2>/dev/null; then
+  FIXUP_FLAG="-Wl,-fixup_chains"
+fi
+UFLAGS=(-arch arm64e -O2 -static -nostdlib -fno-builtin -fno-stack-protector -Wl,-e,__start "$FIXUP_FLAG")
 /usr/bin/clang "${UFLAGS[@]}" -Wl,-segaddr,__TEXT,0xffffffe000004000 -Wl,-segaddr,__DATA,0xffffffe000008000 \
     guest/kernel_xnu_arm64e.c -o dist/rootfs/kernel.arm64e.macho
 

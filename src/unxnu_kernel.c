@@ -676,6 +676,60 @@ static void guest_write64(uint64_t pgd, uint64_t va, uint64_t v) {
     *(uint64_t *)(pa_ptr(pa) + (va & PAGE_MASK)) = v;
 }
 
+static int walk_fixup_chain(uint64_t pgd, uint64_t addr, uint16_t fmt, uint64_t mh_base_va, uint64_t slide) {
+    uint64_t stride = (fmt == 1 || fmt == 9 || fmt == 12 || fmt == 13 || fmt == 15) ? 8ULL : 4ULL;
+    int fixed = 0;
+    while (1) {
+        uint64_t raw = guest_read64(pgd, addr);
+        uint64_t next = 0;
+        if (fmt == 1 || fmt == 7 || fmt == 9 || fmt == 10 || fmt == 12) {
+            /* ARM64E formats */
+            uint64_t auth = (raw >> 63) & 1ULL;
+            uint64_t bind = (raw >> 62) & 1ULL;
+            next = (raw >> 51) & 0x7ffULL;
+            if (!bind) {
+                if (auth) {
+                    uint64_t target = mh_base_va + (raw & 0xffffffffULL);
+                    uint64_t div = (raw >> 32) & 0xffffULL;
+                    uint64_t addr_div = (raw >> 48) & 1ULL;
+                    uint32_t key = (uint32_t)((raw >> 49) & 3ULL);
+                    uint64_t disc = addr_div ? (div ? ((addr & 0x0000ffffffffffffULL) | (div << 48)) : addr) : div;
+                    uint64_t signed_ptr = kw_pac_sign(g_cpu, target, disc, key);
+                    guest_write64(pgd, addr, signed_ptr);
+                } else {
+                    uint64_t target;
+                    if (fmt == 1 || fmt == 10) {
+                        uint64_t b43 = raw & 0x000007ffffffffffULL;
+                        uint64_t high8 = (raw >> 43) & 0xffULL;
+                        int64_t sext43 = ((int64_t)(b43 << 21)) >> 21;
+                        target = ((high8 << 56) | ((uint64_t)sext43 & 0x00ffffffffffffffULL)) + slide;
+                    } else {
+                        target = mh_base_va + (raw & 0x000007ffffffffffULL);
+                    }
+                    guest_write64(pgd, addr, target);
+                }
+                fixed++;
+            }
+        } else if (fmt == 2 || fmt == 6) {
+            /* Plain 64-bit formats */
+            uint64_t bind = (raw >> 63) & 1ULL;
+            next = (raw >> 51) & 0xfffULL;
+            if (!bind) {
+                uint64_t t36 = raw & 0x0fffffffffULL;
+                uint64_t high8 = (raw >> 36) & 0xffULL;
+                uint64_t target = (fmt == 6 ? mh_base_va + t36 : t36 + slide) | (high8 << 56);
+                guest_write64(pgd, addr, target);
+                fixed++;
+            }
+        } else {
+            break;
+        }
+        if (next == 0) break;
+        addr += next * stride;
+    }
+    return fixed;
+}
+
 /* Apply LC_DYLD_CHAINED_FIXUPS inside a mapped Sv48 pmap using kw_pac_sign */
 static int apply_chained_fixups(uint64_t pgd, const uint8_t *file, size_t file_len,
                                 uint32_t dataoff, uint32_t datasize, uint64_t mh_base_va, uint64_t slide) {
@@ -692,62 +746,32 @@ static int apply_chained_fixups(uint64_t pgd, const uint8_t *file, size_t file_l
         if (!off) continue;
         const struct chained_starts_seg *seg = (const struct chained_starts_seg *)((const uint8_t *)img + off);
         uint16_t fmt = seg->pointer_format;
-        uint64_t stride = (fmt == 1 || fmt == 9 || fmt == 12 || fmt == 13 || fmt == 15) ? 8ULL : 4ULL;
         uint64_t seg_va = mh_base_va + seg->segment_offset;
 
         for (uint16_t p = 0; p < seg->page_count; p++) {
             uint16_t start = seg->page_start[p];
             if (start == 0xFFFF) continue;
             uint64_t addr = seg_va + (uint64_t)p * seg->page_size + (start & 0x7FFFU);
-            while (1) {
-                uint64_t raw = guest_read64(pgd, addr);
-                uint64_t next = 0;
-                if (fmt == 1 || fmt == 7 || fmt == 9 || fmt == 10 || fmt == 12) {
-                    /* ARM64E formats */
-                    uint64_t auth = (raw >> 63) & 1ULL;
-                    uint64_t bind = (raw >> 62) & 1ULL;
-                    next = (raw >> 51) & 0x7ffULL;
-                    if (!bind) {
-                        if (auth) {
-                            uint64_t target = mh_base_va + (raw & 0xffffffffULL);
-                            uint64_t div = (raw >> 32) & 0xffffULL;
-                            uint64_t addr_div = (raw >> 48) & 1ULL;
-                            uint32_t key = (uint32_t)((raw >> 49) & 3ULL);
-                            uint64_t disc = addr_div ? (div ? ((addr & 0x0000ffffffffffffULL) | (div << 48)) : addr) : div;
-                            uint64_t signed_ptr = kw_pac_sign(g_cpu, target, disc, key);
-                            guest_write64(pgd, addr, signed_ptr);
-                        } else {
-                            uint64_t target;
-                            if (fmt == 1 || fmt == 10) {
-                                uint64_t b43 = raw & 0x000007ffffffffffULL;
-                                uint64_t high8 = (raw >> 43) & 0xffULL;
-                                int64_t sext43 = ((int64_t)(b43 << 21)) >> 21;
-                                target = ((high8 << 56) | ((uint64_t)sext43 & 0x00ffffffffffffffULL)) + slide;
-                            } else {
-                                target = mh_base_va + (raw & 0x000007ffffffffffULL);
-                            }
-                            guest_write64(pgd, addr, target);
-                        }
-                        fixed++;
-                    }
-                } else if (fmt == 2 || fmt == 6) {
-                    /* Plain 64-bit formats */
-                    uint64_t bind = (raw >> 63) & 1ULL;
-                    next = (raw >> 51) & 0xfffULL;
-                    if (!bind) {
-                        uint64_t t36 = raw & 0x0fffffffffULL;
-                        uint64_t high8 = (raw >> 36) & 0xffULL;
-                        uint64_t target = (fmt == 6 ? mh_base_va + t36 : t36 + slide) | (high8 << 56);
-                        guest_write64(pgd, addr, target);
-                        fixed++;
-                    }
-                } else {
-                    break;
-                }
-                if (next == 0) break;
-                addr += next * stride;
-            }
+            fixed += walk_fixup_chain(pgd, addr, fmt, mh_base_va, slide);
         }
+    }
+    return fixed;
+}
+
+/* Apply __TEXT,__chain_starts (dyld_chained_starts_offsets from -Wl,-fixup_chains_section) */
+static int apply_chain_starts_section(uint64_t pgd, const uint8_t *file, size_t file_len,
+                                      uint32_t dataoff, uint32_t datasize, uint64_t mh_base_va, uint64_t slide) {
+    if ((uint64_t)dataoff + datasize > file_len || datasize < 8U)
+        return -1;
+    const uint32_t *words = (const uint32_t *)(file + dataoff);
+    uint16_t fmt = (uint16_t)words[0];
+    uint32_t count = words[1];
+    if (8ULL + (uint64_t)count * 4ULL > datasize)
+        return -1;
+    int fixed = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (words[2 + i] == 0xFFFFFFFFU) continue;
+        fixed += walk_fixup_chain(pgd, mh_base_va + words[2 + i], fmt, mh_base_va, slide);
     }
     return fixed;
 }
@@ -789,6 +813,7 @@ static int load_macho_into_pmap(uint64_t pgd, const uint8_t *file, size_t file_l
     int has_entry_off = 0;
     uint64_t entry_off = 0;
     uint32_t cf_off = 0, cf_size = 0;
+    uint32_t cs_off = 0, cs_size = 0;
 
     const uint8_t *p = file + sizeof(*mh);
     for (uint32_t i = 0; i < mh->ncmds; i++) {
@@ -798,6 +823,13 @@ static int load_macho_into_pmap(uint64_t pgd, const uint8_t *file, size_t file_l
             if (seg->vmsize == 0 || k_strncmp(seg->segname, "__PAGEZERO", 16) == 0) {
                 p += lc->cmdsize;
                 continue;
+            }
+            const struct macho_sect64 *sects = (const struct macho_sect64 *)(p + sizeof(struct macho_seg64));
+            for (uint32_t si = 0; si < seg->nsects; si++) {
+                if (k_strncmp(sects[si].sectname, "__chain_starts", 16) == 0 && sects[si].size >= 8U) {
+                    cs_off = sects[si].offset;
+                    cs_size = (uint32_t)sects[si].size;
+                }
             }
             if (seg->fileoff == 0 && k_strncmp(seg->segname, "__TEXT", 16) == 0)
                 mh_base_va = seg->vmaddr;
@@ -850,6 +882,8 @@ static int load_macho_into_pmap(uint64_t pgd, const uint8_t *file, size_t file_l
     int fixups = 0;
     if (cf_size > 0) {
         fixups = apply_chained_fixups(pgd, file, file_len, cf_off, cf_size, mh_base_va, 0);
+    } else if (cs_size > 0) {
+        fixups = apply_chain_starts_section(pgd, file, file_len, cs_off, cs_size, mh_base_va, 0);
     }
 
     /* Tighten segment permissions (drop temporary PTE_W on read-only __TEXT) */
