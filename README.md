@@ -1,5 +1,8 @@
 # UnXNU Workbench
 
+[![UnXNU Build & Unit Test CI](https://github.com/0xJacky/unxnu/actions/workflows/ci.yml/badge.svg)](https://github.com/0xJacky/unxnu/actions/workflows/ci.yml)
+[![Repository Compliance & Syntax Gate](https://github.com/0xJacky/unxnu/actions/workflows/compliance.yml/badge.svg)](https://github.com/0xJacky/unxnu/actions/workflows/compliance.yml)
+
 **Dual-Track XNU / Darwin `arm64e` Interoperability & GPU Virtualization Research Workbench**
 
 UnXNU pairs two complementary execution tracks behind a single zero-dependency Web Console (`server.mjs` + `web/index.html`):
@@ -48,7 +51,8 @@ All upstream modifications are maintained as clean, auditable patch series in [`
 ├── cli.mjs               # Headless Node.js Wasm64 runner & test harness
 ├── src/                  # Wasm64 XNU personality kernel & FKI_CAP_EL0 host (GPL-2.0-or-later)
 ├── guest/                # Clean-room arm64e Mach-O test userland & framebuffer demo (MIT)
-├── scripts/              # Patcher, kc-apple-pvg builder, UXF2 encoder (fb_fast.c), pvg-streamd.py & native-streamd.py
+├── scripts/              # Patcher, test runner, kc-apple-pvg builder, UXF2 encoder & stream daemons
+├── tests/                # Unit & sanitizer suites (UXF2/streamd, server.mjs, Wasm64 PAC/CoW, PVG bridge)
 ├── patches/              # Standalone diff series against unkernel, xnulinux, virglrenderer, and libkrun
 ├── run-standalone.sh     # Tart-free krunkit + gvproxy launcher (GPU_BACKEND=pvg|venus|cpu)
 ├── unkernel/             # Git submodule: pithings/unkernel
@@ -88,6 +92,15 @@ Follow [`xnulinux/docs/hosted-service.md`](xnulinux/docs/hosted-service.md) to b
 # In another terminal:
 node server.mjs
 # Open http://127.0.0.1:8787/ (auto-detects Track B)
+```
+
+### 4. Run Unit & Sanitizer Test Suites
+
+```bash
+./scripts/run-tests.sh
+# Runs: compliance gate, clean patch apply (01/02/05), xnu.ko ASan+UBSan loader/ADT suite,
+# UXF2 + native-streamd + triple-buffered pvg-streamd unit tests, server.mjs HTTP/Range/COOP-COEP
+# tests, Track A Wasm64 PAC/CoW/Mach IPC boot tests, and macOS XnuPVG/pvg_bridge native checks.
 ```
 
 ---

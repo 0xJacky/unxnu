@@ -1,0 +1,92 @@
+name: UnXNU Build & Unit Test CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-sanitizers-and-streamd:
+    name: Linux · xnu.ko ASan/UBSan + UXF2 + Server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Apply submodule research patches & verify idempotence
+        run: |
+          ./scripts/apply-patches.sh
+          ./scripts/apply-patches.sh
+
+      - name: Run unified Linux unit & sanitizer test suite
+        run: ./scripts/run-tests.sh
+
+  macos-arm64-wasm64-and-pvg:
+    name: macOS arm64 · kwemu PAC + Wasm64 Boot + XnuPVG
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache & install Zig 0.16.0 (aarch64-macos)
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: tools/zig-aarch64-macos-0.16.0
+          key: zig-aarch64-macos-0.16.0
+
+      - name: Download Zig 0.16.0 on cache miss
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p tools
+          curl -fLsS https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz | tar -xJ -C tools
+
+      - name: Install Homebrew LLVM (wasm64 clang + wasm-ld)
+        run: |
+          if [ ! -x /opt/homebrew/opt/llvm/bin/clang ] || { [ ! -x /opt/homebrew/opt/lld/bin/wasm-ld ] && [ ! -x /opt/homebrew/bin/wasm-ld ]; }; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install llvm lld
+          fi
+
+      - name: Apply submodule research patches
+        run: ./scripts/apply-patches.sh
+
+      - name: Run kwemu ARM64 + FEAT_PAuth + Wasm64 JIT unit tests
+        run: |
+          (cd unkernel && ../tools/zig-aarch64-macos-0.16.0/zig build test -Dkwemu-a64-fuzz=25)
+
+      - name: Build Track A unxnu.wasm + arm64e Mach-O kernel & userland
+        run: |
+          WASMLD_BIN="/opt/homebrew/bin/wasm-ld"
+          if [ ! -x "$WASMLD_BIN" ] && [ -x "/opt/homebrew/opt/lld/bin/wasm-ld" ]; then
+            WASMLD_BIN="/opt/homebrew/opt/lld/bin/wasm-ld"
+          elif [ ! -x "$WASMLD_BIN" ] && [ -x "/opt/homebrew/opt/llvm/bin/wasm-ld" ]; then
+            WASMLD_BIN="/opt/homebrew/opt/llvm/bin/wasm-ld"
+          fi
+          ZIG="$PWD/tools/zig-aarch64-macos-0.16.0/zig" \
+          WCLANG="/opt/homebrew/opt/llvm/bin/clang" \
+          WASMLD="$WASMLD_BIN" \
+          ./build.sh
+
+      - name: Run full macOS arm64 test suite (NEON UXF2, Wasm64 PAC/CoW, XnuPVG, PVG Bridge)
+        run: |
+          ./scripts/run-tests.sh
+          node cli.mjs --test
+          node cli.mjs --test --mac

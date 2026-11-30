@@ -281,5 +281,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`UnXNU Browser Lab running at http://127.0.0.1:${PORT}/`);
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : PORT;
+  console.log(`UnXNU Browser Lab running at http://127.0.0.1:${actualPort}/`);
 });

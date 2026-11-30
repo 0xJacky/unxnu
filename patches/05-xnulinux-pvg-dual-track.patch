@@ -450,6 +450,47 @@ index b306cbd..09101af 100755
    make -s -C gpu/xnu-drm >/dev/null
    # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
    sudo systemd-run -q --unit xnudrmd --collect -p Nice=-20 ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index 268a35e..e05c3a3 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -276,8 +276,8 @@ static int bad;
+ static struct {
+ 	int cpus; unsigned long ecpus;
+ 	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
+-	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
+-} want = { 1, 0, "VirtualMac2,1", 0, 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
++	int fb_w, fb_h, vm16k, md0, vmm_present;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
++} want = { 1, 0, "VirtualMac2,1", 0, 0, 0, 0, 0, 0, 1280, 800, 1, 0, 0 };
+ 
+ static const struct xr_node *dt_root;
+ static const struct xr_node *at(const char *path)
+@@ -529,7 +529,8 @@ static int boot_data(uint64_t image_end)
+ 	}
+ 
+ 	/* /defaults (IODeviceTreeAlloc, the TUNABLE_DTs), /options (IODTNVRAM), /product (PE_init_platform, hw.optional's brand string) */
+-	at("/defaults");
++	n = at("/defaults");
++	if (want.vmm_present) u32(n, "/defaults", "vmm-present", 1); else none(n, "/defaults", "vmm-present");
+ 	at("/options");
+ 	n = at("/product");
+ 	CK(xr_find(dt_root, "name", "product") == n, "the first node named \"product\" is not /product");
+@@ -874,6 +875,7 @@ static int c_fb_none(void) { small(); fb_height = want.fb_h = 0; return insmod(0
+ static int c_fb_odd(void) { small(); fb_width = want.fb_w = 1366; fb_height = want.fb_h = 767; return insmod(0, handed); }
+ static int c_fb_neg(void) { small(); fb_width = want.fb_w = -1280; return insmod(0, handed); }
+ static int c_vm4k(void) { small(); vm16k = want.vm16k = 0; return insmod(0, handed); }
++static int c_vmm_present(void) { small(); vmm_present = want.vmm_present = 1; return insmod(0, handed); }
+ static int c_hz(void) { small(); host_hz = 1000000000; return insmod(0, handed); }	/* Armv8.6's 1 GHz counter */
+ static int c_args(void)
+ {
+@@ -1234,6 +1236,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+ 	{ "fb_width=-1280: none either", c_fb_neg },
+ 	{ "a 1366 x 767 framebuffer", c_fb_odd },
+ 	{ "vm16k=0: 4 KB VM pages on the command line", c_vm4k },
++	{ "vmm_present=1: /defaults/vmm-present=<1> exposed for MobileGestalt IsVirtualDevice", c_vmm_present },
+ 	{ "a 1 GHz counter: timebase-frequency, and the 24 MHz timebase asked of XNU", c_hz },
+ 	{ "bootargs end the command line, and theirs replace the built-in debug= and serial=", c_args },
+ 	{ "the longest bootargs that fit fill the command line to its last character", c_args_edge },
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
 index 6cab9a7..9a5f8d7 100644
 --- a/xnu-ko/xnu_main.c

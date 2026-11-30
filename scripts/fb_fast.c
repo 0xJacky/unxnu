@@ -4,7 +4,12 @@
  * Compiles inside the arm64 Linux VM as /opt/xnulinux/libfb_fast.so:
  *   gcc -O3 -mcpu=native -shared -fPIC scripts/fb_fast.c -o /opt/xnulinux/libfb_fast.so
  */
+#if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
+#define UNXNU_HAVE_NEON 1
+#else
+#define UNXNU_HAVE_NEON 0
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -21,6 +26,7 @@ uint64_t fb_hash_and_swizzle(const uint8_t *bgra, uint8_t *rgba, size_t npix, ui
     if (h == prev_crc) return h;
 
     size_t i = 0;
+#if UNXNU_HAVE_NEON
     uint8x16_t ff = vdupq_n_u8(0xff);
     for (; i + 16 <= npix; i += 16) {
         uint8x16x4_t px = vld4q_u8(bgra + i * 4);
@@ -30,6 +36,7 @@ uint64_t fb_hash_and_swizzle(const uint8_t *bgra, uint8_t *rgba, size_t npix, ui
         px.val[3] = ff;
         vst4q_u8(rgba + i * 4, px);
     }
+#endif
     for (; i < npix; i++) {
         rgba[i * 4 + 0] = bgra[i * 4 + 2];
         rgba[i * 4 + 1] = bgra[i * 4 + 1];
@@ -41,6 +48,7 @@ uint64_t fb_hash_and_swizzle(const uint8_t *bgra, uint8_t *rgba, size_t npix, ui
 
 static inline void swizzle_row_neon(const uint8_t *src, uint8_t *dst, uint32_t tw) {
     uint32_t x = 0;
+#if UNXNU_HAVE_NEON
     uint8x16_t ff = vdupq_n_u8(0xff);
     for (; x + 16 <= tw; x += 16) {
         uint8x16x4_t px = vld4q_u8(src + x * 4);
@@ -50,6 +58,7 @@ static inline void swizzle_row_neon(const uint8_t *src, uint8_t *dst, uint32_t t
         px.val[3] = ff;
         vst4q_u8(dst + x * 4, px);
     }
+#endif
     for (; x < tw; x++) {
         dst[x * 4 + 0] = src[x * 4 + 2];
         dst[x * 4 + 1] = src[x * 4 + 1];

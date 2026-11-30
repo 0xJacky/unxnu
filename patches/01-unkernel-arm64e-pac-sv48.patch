@@ -675,6 +675,99 @@ index 9ffd762..bb075f7 100644
 +    _ext_pad: u32 = 0,
 +    cntvct_offset: u64 = 0,
  };
+diff --git a/src/a64/tests_excl.zig b/src/a64/tests_excl.zig
+index 2f2208d..7bba237 100644
+--- a/src/a64/tests_excl.zig
++++ b/src/a64/tests_excl.zig
+@@ -473,28 +473,19 @@ test "a64 system: what EL0 may not do is ILLEGAL" {
+         0xd4000002, 0xd4000003, // hvc, smc
+         0xd4400000, 0xd4a00001, 0xd4a00002, 0xd4a00003, // hlt, dcps1..3
+         0xd69f03e0, 0xd6bf03e0, // eret, drps
+-        0xd65f0bff, 0xd71f0820, 0xd63f081f, // retaa, braa, blraaz
+-        0xd50330ff, // sb (FEAT_SB)
+-        0xd5033a3f, // dsb nXS (FEAT_XS)
+-        0xd503307f, // tcommit
+         0xd503301f, // barrier op2 = 0 (unallocated)
+-        0xd50340df, // msr daifset, #0
+-        0xd500401f, // cfinv
+         0xd5031000, // wfet x0
+         0xd503201e, // hint with Rt != 11111
+         0xd5280000, // sysl
+         0xd50b7c20, 0xd50b7d20, // dc cvap, dc cvadp
+-        0xd5087620, 0xd508751f, // dc ivac, ic iallu (EL1)
++        0xd5087620, 0xd508751f, // dc ivac, ic iallu (EL1 without kpgd)
+         0xd50b7460, // dc gva (MTE)
+         mrs(3, 3, 2, 4, 0, 0), mrs(3, 3, 2, 4, 1, 0), // rndr, rndrrs
+-        mrs(3, 3, 14, 0, 1, 0), mrs(3, 3, 14, 0, 6, 0), // cntpct, cntvctss
++        mrs(3, 3, 14, 0, 6, 0), // cntvctss
+         mrs(3, 3, 14, 3, 1, 0), mrs(3, 3, 14, 2, 1, 0), // cntv_ctl, cntp_ctl
+-        mrs(3, 3, 4, 2, 1, 0), // daif
+         mrs(3, 0, 4, 2, 2, 0), // currentel
+         mrs(3, 3, 9, 12, 0, 0), // pmcr_el0
+         mrs(3, 3, 13, 0, 5, 0), // tpidr2_el0
+-        mrs(3, 3, 4, 2, 6, 0), // ssbs
+-        mrs(3, 3, 4, 2, 5, 0), // dit
+         mrs(2, 3, 0, 1, 0, 0), // mdccsr_el0 (debug)
+         mrs(3, 0, 0, 1, 0, 0), // id_pfr0_el1 (CRm = 1: not emulated by Linux)
+         mrs(3, 0, 0, 0, 1, 0), // CRm = 0, op2 = 1
+@@ -525,3 +516,36 @@ test "a64 system: what EL0 may not do is ILLEGAL" {
+     try t.expectEqual(@as(u32, mach.EV_BREAKPOINT), m.run(10));
+     try t.expectEqual(@as(u64, 0x12000), m.regs.pc);
+ }
++
++test "a64 pac: FEAT_PAuth PACIA/AUTIA/XPACI/RETAA roundtrip and forgery poison" {
++    var m = try Machine.init(t.allocator);
++    defer m.deinit();
++    m.cpu.priv.a64.pac_keys[0] = .{ 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210 };
++    m.cpu.priv.a64.pac_keys[2] = .{ 0x1122_3344_5566_7788, 0x99aa_bbcc_ddeeff00 };
++    m.cpu.priv.a64.pac_en = 0x1f;
++    m.regs.sp = 0x7fff_f000;
++    m.regs.x[0] = 0x0000_0001_0000_4000;
++    m.regs.x[1] = 0xdead_beef;
++    m.regs.x[30] = 0x10028;
++    m.code(0x10000, &.{
++        0xdac10820, // pacda x0, x1
++        0xaa0003e2, // mov x2, x0 (signed)
++        0xaa0003e3, // mov x3, x0
++        0xdac147e3, // xpacd x3 (strip without key)
++        0xdac11820, // autda x0, x1 (valid auth)
++        0x91000421, // add x1, x1, #1 (wrong modifier!)
++        0xdac11822, // autda x2, x1 (forged modifier -> poison!)
++        0xd503233f, // paciasp (sign x30 with sp)
++        0xd65f0bff, // retaa -> jumps over udf #0 to 0x10028!
++        0x00000000, // udf #0 (skipped by retaa)
++        svc0,       // 0x10028
++    });
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(20));
++    try t.expectEqual(@as(u64, 0x1002c), m.regs.pc);
++    try t.expectEqual(@as(u64, 0x0000_0001_0000_4000), m.regs.x[0]);
++    try t.expectEqual(@as(u64, 0x0000_0001_0000_4000), m.regs.x[3]);
++    try t.expect(m.regs.x[2] >> 48 != 0); // poisoned upper bits on auth failure
++    try t.expectEqual(@as(u64, 2), m.cpu.priv.a64.pac_signs);
++    try t.expectEqual(@as(u64, 3), m.cpu.priv.a64.pac_auths);
++    try t.expectEqual(@as(u64, 1), m.cpu.priv.a64.pac_fails);
++}
+diff --git a/src/a64/tests_lse.zig b/src/a64/tests_lse.zig
+index a414c89..4014b24 100644
+--- a/src/a64/tests_lse.zig
++++ b/src/a64/tests_lse.zig
+@@ -322,7 +322,7 @@ test "a64 lse: ILLEGAL while disabled, reserved neighbours ILLEGAL, ID_AA64ISAR0
+     m.mapData(0x20000, 1);
+     m.regs.x[3] = 0x20000;
+     m.regs.x[4] = 0x20000;
+-    const legal = [_]u32{ ldop(3, 0, 0, .add, 1, 3, 2), ldop(2, 1, 1, .swp, 1, 3, 2), ldop(0, 0, 1, .umin, 1, 3, 31), casw(3, 1, 1, 1, 3, 2), caspw(true, 0, 0, 0, 4, 2), caspw(false, 1, 0, 6, 4, 8) };
++    const legal = [_]u32{ ldop(3, 0, 0, .add, 1, 3, 2), ldop(2, 1, 1, .swp, 1, 3, 2), ldop(0, 0, 1, .umin, 1, 3, 31), ldop(3, 1, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), casw(3, 1, 1, 1, 3, 2), caspw(true, 0, 0, 0, 4, 2), caspw(false, 1, 0, 6, 4, 8) };
+     for (legal) |w| {
+         m.code(0x10000, &.{ w, svc0 });
+         try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+@@ -332,7 +332,6 @@ test "a64 lse: ILLEGAL while disabled, reserved neighbours ILLEGAL, ID_AA64ISAR0
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (1 << 12), // o3 = 1, opc = 001 (ST64BV0, RCWCLR)
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (2 << 12),
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (3 << 12), // ST64B, LD64B
+-        ldop(3, 1, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), // LDAPR (FEAT_LRCPC)
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (5 << 12),
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (7 << 12),
+         casw(3, 0, 0, 1, 3, 2) & ~@as(u32, 1 << 10), // CAS with Rt2 != 11111
 diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
 index 5b361d5..1bec548 100644
 --- a/src/emu/kwemu.zig
