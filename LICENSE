@@ -1,0 +1,58 @@
+UnXNU Research Workbench — Multi-License Summary & Upstream Notices
+===================================================================
+
+This repository is a multi-license systems research project kept strictly
+partitioned along process, kernel-module, and upstream submodule boundaries.
+Every source file carries an explicit `SPDX-License-Identifier` header; full
+license texts are located in `LICENSES/`.
+
+1. License Partition Map
+------------------------
+
+- MIT (`LICENSES/MIT.txt`):
+  * `web/`, `server.mjs`, `cli.mjs`, `build.sh`, `run-standalone.sh`
+  * `guest/` (clean-room Darwin arm64e test binaries and framebuffer demo)
+  * `scripts/` (build automation, `fb_fast.c` NEON UXF2 encoder, `native-streamd.py`)
+  * `patches/03-virglrenderer-macos-venus-multiring-moltenvk.patch` (matches upstream
+    Mesa / virglrenderer MIT license)
+
+- GPL-2.0-or-later / GPL-2.0-only (`LICENSES/GPL-2.0-only.txt`, `LICENSES/GPL-2.0-or-later.txt`):
+  * `src/unxnu_kernel.c`, `src/fki_wasm_host.c` (`GPL-2.0-or-later`, interfaces with
+    `unkernel`'s `libkwemu` at build time)
+  * `patches/01-unkernel-arm64e-pac-sv48.patch` (`GPL-2.0-only` / `GPL-2.0-or-later`,
+    modifies `pithings/unkernel` to add ARMv8.3-A `FEAT_PAuth` & `TTBR1` support)
+
+- Upstream Submodule & Patch Licenses (`patches/02-xnulinux-venus-dual-gpu-4k120.patch`):
+  * Modifies `AFK-surf/xnulinux` strictly under each subdirectory's upstream license:
+    - `fki-ko/`, `gpu/xnu-drm/xnudrmd.c`, `scripts/`: `GPL-2.0-only`
+    - `gpu/xnu-cpu-metal/`: `GPL-2.0-or-later`
+    - `gpu/xnu-drm/darwin/`, `gpu/venus/`: `MIT`
+    - `xnu-ko/`: `APSL-2.0` (`LICENSES/APSL-2.0.txt`). Note: `xnu.ko` (APSL-2.0) and
+      `fki.ko` (GPL-2.0-only) remain separate loadable kernel modules compiled locally
+      on the user's host; no combined prebuilt binary linking APSL-2.0 and GPL-2.0
+      code is distributed by this repository.
+
+2. Upstream Attributions
+------------------------
+
+- `unkernel` (`https://github.com/pithings/unkernel`) — Copyright (c) pithings contributors (GPL-2.0).
+- `xnulinux` (`https://github.com/AFK-surf/xnulinux`) — Copyright (c) 2026 Heyang Zhou and contributors.
+- `XnuDisplay`, `XnuInput`, `XnuEthernet` (in `xnulinux`) — derived from `Droid-VM/macOS-DroidVM` (BSD-2-Clause-Patent).
+- `virglrenderer` (`https://gitlab.freedesktop.org/virgl/virglrenderer`) — Copyright (c) Collabora, Google LLC, Mesa contributors (MIT).
+- `libkrun` / `krunkit` (`https://github.com/containers/libkrun`) — Apache-2.0.
+
+3. No Proprietary Apple Software Distributed
+--------------------------------------------
+
+This repository contains ZERO Apple Inc. proprietary binaries, IPSW images,
+kernelcaches, trustcaches, system disk images, or cryptographic keys.
+Users who choose to test Track B with Apple's macOS must run the build scripts
+locally on their own licensed Apple-branded hardware using downloads fetched
+directly from Apple's official CDN in accordance with Apple's macOS Software
+License Agreement.
+
+Apple, macOS, Darwin, XNU, Aqua, Metal, and Apple Silicon are trademarks of
+Apple Inc., registered in the U.S. and other countries. This independent
+interoperability research project is not affiliated with or endorsed by Apple Inc.
+
+Copyright (c) 2026 0xJacky and contributors.

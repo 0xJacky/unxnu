@@ -1,0 +1,829 @@
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index ecc318c..33d79ef 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -179,6 +179,7 @@ int fki_thread_should_stop(void);
+ void fki_thread_wait(const volatile unsigned long *flag);
+ void fki_thread_wake(void *thread);
+ void fki_msleep(unsigned int ms);
++void fki_usleep(unsigned int us);
+ /*
+  * Foreign kernel faults: a kernel-mode data or instruction abort whose address or faulting pc is in [lo, hi) is offered
+  * to handler (far, esr, the faulting registers) before Linux's own handling; handler returns 0 when the exception should
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index 625ba49..ef8bf35 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -168,6 +168,16 @@ void fki_msleep(unsigned int ms)
+ }
+ EXPORT_SYMBOL(fki_msleep);
+ 
++void fki_usleep(unsigned int us)
++{
++	if (!us) {
++		cond_resched();
++		return;
++	}
++	usleep_range(us, us + (us >> 3) + 100);
++}
++EXPORT_SYMBOL(fki_usleep);
++
+ /* ---- running Linux from inside fki_enter() ---- */
+ 
+ struct fki_runs {
+@@ -414,6 +424,9 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
+ EXPORT_SYMBOL(fki_file_open);
+ 
+ #define FKI_FILE_CHUNK (256UL << 10)
++#define FKI_IO_SLOTS 16
++static void *fki_io_pool[FKI_IO_SLOTS];
++static atomic_t fki_io_busy[FKI_IO_SLOTS];
+ 
+ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+ struct fki_file_args { void *file; int write; void *buf; unsigned long len; fki_u64 off; long ret; };
+@@ -439,11 +452,27 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
+ 	struct file *f = file;
+ 	unsigned long done = 0;
+ 	long ret = 0;
+-	void *bounce;
++	void *bounce = NULL;
++	int slot = -1, k, start;
+ 
+ 	local_irq_enable();
+ 	preempt_enable();
+-	bounce = kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
++	start = raw_smp_processor_id() & (FKI_IO_SLOTS - 1);
++	for (k = 0; k < FKI_IO_SLOTS; k++) {
++		int idx = (start + k) & (FKI_IO_SLOTS - 1);
++		if (atomic_cmpxchg_acquire(&fki_io_busy[idx], 0, 1) == 0) {
++			if (!fki_io_pool[idx])
++				fki_io_pool[idx] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
++			if (fki_io_pool[idx]) {
++				slot = idx;
++				bounce = fki_io_pool[idx];
++				break;
++			}
++			atomic_set_release(&fki_io_busy[idx], 0);
++		}
++	}
++	if (!bounce)
++		bounce = kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
+ 	if (!bounce)
+ 		ret = -ENOMEM;
+ 	while (bounce && done < len) {
+@@ -472,7 +501,10 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
+ 		if ((unsigned long)r < n)
+ 			break;
+ 	}
+-	kvfree(bounce);
++	if (slot >= 0)
++		atomic_set_release(&fki_io_busy[slot], 0);
++	else
++		kvfree(bounce);
+ 	preempt_disable();
+ 	local_irq_disable();
+ 	return ret < 0 && !done ? ret : (long)done;
+@@ -531,7 +563,13 @@ static int __init fki_init(void)
+ 
+ static void __exit fki_exit(void)
+ {
++	int i;
++
+ 	fki_hostcall_exit();
++	for (i = 0; i < FKI_IO_SLOTS; i++) {
++		kvfree(fki_io_pool[i]);
++		fki_io_pool[i] = NULL;
++	}
+ 	if (fki_netdev) {
+ 		unregister_netdev(fki_netdev);
+ 		free_netdev(fki_netdev);
+diff --git a/fki-ko/fki_hostcall.c b/fki-ko/fki_hostcall.c
+index 301a6e0..0777835 100644
+--- a/fki-ko/fki_hostcall.c
++++ b/fki-ko/fki_hostcall.c
+@@ -413,6 +413,7 @@ static struct miscdevice hc_dev = {
+ 
+ int fki_hostcall_init(void)
+ {
++	hc_buf = kvmalloc(HC_MAX, GFP_KERNEL);
+ 	return misc_register(&hc_dev);
+ }
+ 
+diff --git a/gpu/venus/patches/0009-venus-fast-relax-on-macos.patch b/gpu/venus/patches/0009-venus-fast-relax-on-macos.patch
+new file mode 100644
+index 0000000..16a23d7
+--- /dev/null
++++ b/gpu/venus/patches/0009-venus-fast-relax-on-macos.patch
+@@ -0,0 +1,37 @@
++From: xnulinux <xnulinux@local>
++Subject: [PATCH] venus: avoid XNU timer-coalesced nanosleep on short ring/semaphore waits
++
++On hosted macOS, ring->shared.head and timeline semaphore feedback live in
++zero-copy host-shared RAM, whereas nanosleep(160 us) on a non-realtime queue
++waiter thread is coalesced to ~940 us by XNU timer slack. Use lightweight ARM64
++EL0 yield spins across the short initial window (~250 us) before falling back
++to os_time_sleep, preserving iteration counts and watchdog warn/abort orders.
++
++--- a/src/virtio/vulkan/vn_common.c
+++++ b/src/virtio/vulkan/vn_common.c
++@@ -252,10 +252,25 @@
++ 
++    uint32_t *iter = &state->iter;
++    (*iter)++;
+++#if DETECT_OS_APPLE
+++   if (*iter < (1u << busy_wait_order)) {
+++      for (int k = 0; k < 64; k++)
+++         __asm__ volatile("yield" ::: "memory");
+++      return;
+++   }
+++   if (*iter < (1u << (busy_wait_order + 2)) && (*iter % (1u << warn_order) != 0)) {
+++      for (int k = 0; k < 256; k++)
+++         __asm__ volatile("yield" ::: "memory");
+++      if ((*iter & 7u) == 0)
+++         thrd_yield();
+++      return;
+++   }
+++#else
++    if (*iter < (1 << busy_wait_order)) {
++       thrd_yield();
++       return;
++    }
+++#endif
++ 
++    state->warn = false;
++    if (unlikely(*iter % (1 << warn_order) == 0)) {
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+index c9a2137..c95c917 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+@@ -3760,11 +3760,29 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
+             useVenus = false;
+             forcedBackend = true;
+         } else {
+-            io_service_t drmSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuDrm"));
+-            if (drmSvc) {
+-                IOObjectRelease(drmSvc);
+-                struct stat st = {};
+-                if (!venusDylib.empty() && stat(venusDylib.c_str(), &st) == 0) useVenus = true;
++            const char *prog = getprogname();
++            // Background icon/asset/ML daemons (especially iconservicesagent's RenderBox SVG/icon
++            // rasterizer) trigger GPU page-fault/hang resets on MoltenVK that collaterally kill
++            // WindowServer's in-flight Liquid Glass command buffers as InnocentVictim. Keep those
++            // background batch workers on isolated CPU lavapipe while all interactive GUI/apps
++            // (WindowServer, Dock, Finder, ControlCenter, Safari, etc.) run on hardware Venus.
++            bool preferLavapipe = prog && (
++                strcmp(prog, "iconservicesagent") == 0 ||
++                strcmp(prog, "com.apple.IconServicesAgent") == 0 ||
++                strcmp(prog, "com.apple.dock.extra") == 0 ||
++                strcmp(prog, "mediaanalysisd") == 0 ||
++                strcmp(prog, "photoanalysisd") == 0 ||
++                strcmp(prog, "WallpaperVideoExtension") == 0
++            );
++            if (preferLavapipe) {
++                setenv("LP_NUM_THREADS", "2", 0);
++            } else {
++                io_service_t drmSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuDrm"));
++                if (drmSvc) {
++                    IOObjectRelease(drmSvc);
++                    struct stat st = {};
++                    if (!venusDylib.empty() && stat(venusDylib.c_str(), &st) == 0) useVenus = true;
++                }
+             }
+         }
+         directDylib = useVenus ? venusDylib : lvpDylib;
+diff --git a/gpu/xnu-drm/darwin/xnudrm.c b/gpu/xnu-drm/darwin/xnudrm.c
+index 9a9289c..15a55e8 100644
+--- a/gpu/xnu-drm/darwin/xnudrm.c
++++ b/gpu/xnu-drm/darwin/xnudrm.c
+@@ -43,9 +43,9 @@ static struct xnode { int fd; io_connect_t conn; } nodes[64];	/* open render nod
+ static unsigned nnodes;
+ static struct xmap { void *va; size_t len; uint64_t id; io_connect_t conn; } *maps;
+ static unsigned nmaps;
+-static struct xfence { dev_t dev; ino_t ino; int wfd; uint64_t id; io_connect_t conn; unsigned refs; } *fences;	/* refs: descriptors of the read end */
++static struct xfence { dev_t dev; ino_t ino; int rfd; int wfd; uint64_t id; io_connect_t conn; unsigned refs; int done; } *fences;	/* refs: descriptors of the read end */
+ static unsigned nfences;
+-struct xsfence { uint64_t id; io_connect_t conn; unsigned refs; };
++struct xsfence { uint64_t id; io_connect_t conn; unsigned refs; int done; };
+ static struct xsfd { int fd; struct xsfence *f; } *sfds;	/* sandbox fences (when SYS_pipe is denied) */
+ static unsigned nsfds;
+ static uint8_t *buf;			/* message, then reply */
+@@ -67,16 +67,28 @@ static int open_dummy_fd(void)	/* under lk */
+ 	return open("/etc/passwd", O_RDONLY | O_CLOEXEC);
+ }
+ 
++static void fence_close_raw(io_connect_t c, uint64_t id)
++{
++	if (!c || !id) return;
++	struct xnudrm_hdr h = { .magic = XNUDRM_MAGIC, .op = XNUDRM_FENCE_CLOSE, .arg0 = id, .arg1 = 0 };
++	uint64_t in[4] = { (uintptr_t)&h, sizeof(h), (uintptr_t)&h, sizeof(h) };
++	uint64_t out = 0;
++	uint32_t nout = 1;
++	(void)IOConnectCallScalarMethod(c, 0, in, 4, &out, &nout);
++}
++
+ /* A new descriptor has this number: an entry still there is of one closed behind our back (an exported fence fd, closed by
+- * the application itself), and would answer for the new one. No host call here (buf may hold a reply being copied out):
+- * an unsignalled fence stays with xnudrmd until the node closes. Under lk. */
++ * the application itself), and would answer for the new one. Uses stack-local fence_close_raw so buf is untouched. Under lk. */
+ static void forget_sfd(int fd)
+ {
+ 	for (unsigned i = 0; i < nsfds; i++) {
+ 		if (sfds[i].fd == fd) {
+ 			struct xsfence *sf = sfds[i].f;
+ 			sfds[i] = sfds[--nsfds];
+-			if (--sf->refs == 0) free(sf);
++			if (--sf->refs == 0) {
++				if (sf->id) fence_close_raw(sf->conn, sf->id);
++				free(sf);
++			}
+ 			return;
+ 		}
+ 	}
+@@ -185,10 +197,13 @@ int xnudrm_close(int fd)
+ 		}
+ 	}
+ 	struct xfence *f = nfences ? fence_of(fd) : NULL;
+-	if (f && --f->refs == 0) {	/* the read end's last descriptor: nobody can wait for this fence any more */
+-		if (f->wfd >= 0) close(f->wfd);
+-		if (f->id) { conn = f->conn; hdr(XNUDRM_FENCE_CLOSE, f->id, 0); call(0); }
+-		*f = fences[--nfences];
++	if (f) {
++		if (f->rfd == fd) f->rfd = -1;
++		if (--f->refs == 0) {	/* the read end's last descriptor: nobody can wait for this fence any more */
++			if (f->wfd >= 0) close(f->wfd);
++			if (f->id) { conn = f->conn; hdr(XNUDRM_FENCE_CLOSE, f->id, 0); call(0); }
++			*f = fences[--nfences];
++		}
+ 	}
+ 	pthread_mutex_unlock(&lk);
+ 	return close(fd);
+@@ -213,7 +228,7 @@ int xnudrm_dupfd_cloexec(int fd)
+ 	if (nfd < 0) { pthread_mutex_unlock(&lk); return -1; }
+ 	forget_sfd(nfd);
+ 	struct xfence *f = nfences ? fence_of(fd) : NULL;
+-	if (f) f->refs++;
++	if (f) { f->refs++; f->rfd = nfd; }
+ 	for (unsigned i = 0; i < nsfds; i++) {
+ 		if (sfds[i].fd == fd) {
+ 			struct xsfence *sf = sfds[i].f;
+@@ -271,8 +286,7 @@ static int new_fence(uint64_t id)	/* for conn */
+ 		 * would answer for this one */
+ 		for (unsigned i = 0; i < nfences; ) {
+ 			if (fences[i].ino == st.st_ino && fences[i].dev == st.st_dev) {
+-				/* (an unsignalled one's fence stays with xnudrmd until the node closes: no host call here, buf holds the
+-				 * reply being copied out) */
++				if (fences[i].id) fence_close_raw(fences[i].conn, fences[i].id);
+ 				if (fences[i].wfd >= 0) close(fences[i].wfd);
+ 				fences[i] = fences[--nfences];
+ 			} else i++;
+@@ -280,7 +294,7 @@ static int new_fence(uint64_t id)	/* for conn */
+ 		struct xfence *nf = realloc(fences, (nfences + 1) * sizeof(*fences));
+ 		if (!nf) { close(p[0]); close(p[1]); errno = ENOMEM; return -1; }
+ 		fences = nf;
+-		fences[nfences++] = (struct xfence){ st.st_dev, st.st_ino, p[1], id, conn, 1 };
++		fences[nfences++] = (struct xfence){ st.st_dev, st.st_ino, p[0], p[1], id, conn, 1, 0 };
+ 		return p[0];
+ 	}
+ 	if (!denied && errno != EPERM) return -1;
+@@ -294,7 +308,7 @@ static int new_fence(uint64_t id)	/* for conn */
+ 	if (!ns) { free(sf); close(fd); errno = ENOMEM; return -1; }
+ 	sfds = ns;
+ 	forget_sfd(fd);
+-	*sf = (struct xsfence){ id, conn, 1 };
++	*sf = (struct xsfence){ id, conn, 1, 0 };
+ 	sfds[nsfds++] = (struct xsfd){ fd, sf };
+ 	return fd;
+ }
+@@ -393,13 +407,27 @@ static int do_ioctl(unsigned long request, void *arg)
+ 	return r;
+ }
+ 
++static void spin_pause_ns(long ns)
++{
++	struct timespec s0, sn;
++	clock_gettime(CLOCK_MONOTONIC, &s0);
++	for (;;) {
++		for (int k = 0; k < 32; k++)
++			__asm__ volatile("yield" ::: "memory");
++		clock_gettime(CLOCK_MONOTONIC, &sn);
++		long elapsed = (sn.tv_sec - s0.tv_sec) * 1000000000L + (sn.tv_nsec - s0.tv_nsec);
++		if (elapsed >= ns) break;
++	}
++}
++
+ int drmIoctl(int fd, unsigned long request, void *arg)
+ {
+ 	/* A blocking VIRTGPU_WAIT would hold the calling XNU CPU inside fki_hostcall (deaf to IPIs):
+-	 * poll with VIRTGPU_WAIT_NOWAIT and sleep in macOS userspace with exponential backoff up to 2 ms. */
++	 * poll with VIRTGPU_WAIT_NOWAIT, spinning briefly in EL0 first to avoid XNU's ~1 ms nanosleep slack. */
+ 	if ((request & 0xff) == DRM_COMMAND_BASE + DRM_VIRTGPU_WAIT && arg &&
+ 	    !(((struct drm_virtgpu_3d_wait *)arg)->flags & VIRTGPU_WAIT_NOWAIT)) {
+-		long delay_ns = 100000;	/* 100 us -> 2 ms */
++		long delay_ns = 100000;	/* 100 us -> 1 ms after initial spin window */
++		unsigned iter = 0;
+ 		for (;;) {
+ 			struct drm_virtgpu_3d_wait nw = *(struct drm_virtgpu_3d_wait *)arg;
+ 			nw.flags |= VIRTGPU_WAIT_NOWAIT;
+@@ -411,11 +439,15 @@ int drmIoctl(int fd, unsigned long request, void *arg)
+ 				if (r) { errno = -r; return -1; }
+ 				return 0;
+ 			}
+-			struct timespec d = { 0, delay_ns };
+-			nanosleep(&d, NULL);
+-			if (delay_ns < 2000000) {
+-				delay_ns <<= 1;
+-				if (delay_ns > 2000000) delay_ns = 2000000;
++			if (iter++ < 12) {
++				spin_pause_ns(25000);
++			} else {
++				struct timespec d = { 0, delay_ns };
++				nanosleep(&d, NULL);
++				if (delay_ns < 1000000) {
++					delay_ns <<= 1;
++					if (delay_ns > 1000000) delay_ns = 1000000;
++				}
+ 			}
+ 		}
+ 	}
+@@ -477,10 +509,16 @@ int xnudrm_munmap(void *addr, size_t len)
+ 
+ static struct xfence *fence_of(int fd)
+ {
++	if (fd < 0) return NULL;
++	for (unsigned i = 0; i < nfences; i++)
++		if (fences[i].rfd == fd) return &fences[i];
+ 	struct stat st;
+ 	if (fstat(fd, &st)) return NULL;
+ 	for (unsigned i = 0; i < nfences; i++)
+-		if (fences[i].ino == st.st_ino && fences[i].dev == st.st_dev) return &fences[i];
++		if (fences[i].ino == st.st_ino && fences[i].dev == st.st_dev) {
++			fences[i].rfd = fd;
++			return &fences[i];
++		}
+ 	return NULL;
+ }
+ 
+@@ -491,74 +529,102 @@ static struct xsfence *sfd_of(int fd)
+ 	return NULL;
+ }
+ 
+-/* 1 signalled, 0 not yet, <0 error (not known to be signalled: the fence is kept). Called with lk held. */
+-static int fence_wait_id(uint64_t *id, io_connect_t c)
++/* Wait on a fence WITHOUT holding lk: uses a stack-local 32-byte xnudrm_hdr so concurrent
++ * drmIoctl(EXECBUFFER) submissions on other threads in the same process never block on lk. */
++static int fence_wait_raw(io_connect_t c, uint64_t id, uint64_t wait_ns)
+ {
+-	if (!*id) return 1;
+-	conn = c;
+-	hdr(XNUDRM_FENCE_WAIT, *id, 0);
+-	int r = call(0);
+-	if (r == -XNUDRM_ETIME || r == -EINTR) return 0;
+-	if (r) {
+-		if (debug()) fprintf(stderr, "xnudrm: fence %llu wait: %d\n", (unsigned long long)*id, r);
++	if (!id) return 1;
++	struct xnudrm_hdr h = { .magic = XNUDRM_MAGIC, .op = XNUDRM_FENCE_WAIT, .arg0 = id, .arg1 = wait_ns };
++	uint64_t in[4] = { (uintptr_t)&h, sizeof(h), (uintptr_t)&h, sizeof(h) };
++	uint64_t out = 0;
++	uint32_t nout = 1;
++	kern_return_t kr = IOConnectCallScalarMethod(c, 0, in, 4, &out, &nout);
++	if (kr != KERN_SUCCESS) return -EIO;
++	if (h.status == -XNUDRM_ETIME || h.status == -EINTR) return 0;
++	if (h.status) {
++		if (debug()) fprintf(stderr, "xnudrm: fence %llu wait: %d\n", (unsigned long long)id, h.status);
+ 		return -EIO;
+ 	}
+-	hdr(XNUDRM_FENCE_CLOSE, *id, 0);
+-	call(0);
+-	*id = 0;
+ 	return 1;
+ }
+ 
+-static int fence_check(struct xfence *f)
+-{
+-	int r = fence_wait_id(&f->id, f->conn);
+-	if (r > 0 && f->wfd >= 0) {
+-		(void)!write(f->wfd, "s", 1);	/* signalled for good */
+-		close(f->wfd);
+-		f->wfd = -1;
+-	}
+-	return r;
+-}
+-
+ int xnudrm_poll(struct pollfd *fds, nfds_t n, int timeout)
+ {
+ 	struct timespec t0, now;
+ 	struct pollfd rest[n + 1];		/* fds without the sandbox fences */
+-	long delay_ns = 100000;	/* 100 us -> 2 ms */
++	struct { io_connect_t conn; uint64_t id; int is_sf; } q[n + 1];
++	long delay_ns = 100000;	/* 100 us -> 1 ms once past the 500 us EL0 spin window */
++	unsigned iter = 0;
+ 	clock_gettime(CLOCK_MONOTONIC, &t0);
+ 	for (;;) {
+-		int pending = 0, ready = 0, err = 0, n_sf = 0, n_rest = 0;
++		/* 20 us ppoll on iter 0 catches synchronous submits on IRQ; 0 ns on retries avoids holding gCallLock */
++		uint64_t wait_ns = 0;
++		if (timeout != 0 && iter == 0) {
++			wait_ns = 20000ull;
++			if (timeout > 0 && (uint64_t)timeout * 1000000ull < wait_ns)
++				wait_ns = (uint64_t)timeout * 1000000ull;
++		}
++		int pending = 0, ready = 0, err = 0, n_sf = 0, n_rest = 0, any_wait = 0;
+ 		pthread_mutex_lock(&lk);
+ 		for (nfds_t i = 0; i < n; i++) {
+ 			rest[i] = fds[i];
+ 			fds[i].revents = 0;
++			q[i].conn = 0; q[i].id = 0; q[i].is_sf = 0;
+ 			if (fds[i].fd < 0) continue;
+ 			struct xsfence *sf = nsfds ? sfd_of(fds[i].fd) : NULL;
+-			int r;
+ 			if (sf) {
+ 				n_sf++;
+ 				rest[i].fd = -1;
+-				r = fence_wait_id(&sf->id, sf->conn);
+-				if (r > 0 && (fds[i].revents = fds[i].events & (POLLIN | POLLRDNORM))) ready++;
++				if (sf->done || !sf->id) {
++					if ((fds[i].revents = fds[i].events & (POLLIN | POLLRDNORM))) ready++;
++				} else {
++					q[i].conn = sf->conn; q[i].id = sf->id; q[i].is_sf = 1; any_wait = 1;
++				}
+ 			} else {
+ 				struct xfence *f = nfences ? fence_of(fds[i].fd) : NULL;
+ 				n_rest++;
+-				r = f && f->id ? fence_check(f) : 1;
++				if (f && !f->done && f->id) {
++					q[i].conn = f->conn; q[i].id = f->id; q[i].is_sf = 0; any_wait = 1;
++				}
+ 			}
+-			if (r == 0) pending = 1;
+-			if (r < 0) err = -r;
+ 		}
+-		if (debug()) {
+-			fprintf(stderr, "xnudrm: poll %u fds, timeout %d: %s;", (unsigned)n, timeout, err ? "error" : pending ? "pending" : "ready");
++		pthread_mutex_unlock(&lk);
++
++		if (any_wait) {
++			int need_commit = 0;
++			int res[n + 1];
+ 			for (nfds_t i = 0; i < n; i++) {
+-				struct xsfence *sf = nsfds ? sfd_of(fds[i].fd) : NULL;
+-				struct xfence *f = (!sf && nfences) ? fence_of(fds[i].fd) : NULL;
+-				uint64_t id = sf ? sf->id : (f ? f->id : 0);
+-				fprintf(stderr, " fd %d -> %s id %llu", fds[i].fd, (sf || f) ? "fence" : "other", (unsigned long long)id);
++				res[i] = 1;
++				if (!q[i].id) continue;
++				int r = fence_wait_raw(q[i].conn, q[i].id, wait_ns);
++				res[i] = r;
++				if (r > 0) need_commit = 1;
++				else if (r == 0) pending = 1;
++				else err = -r;
++			}
++			if (need_commit) {
++				pthread_mutex_lock(&lk);
++				for (nfds_t i = 0; i < n; i++) {
++					if (!q[i].id || res[i] <= 0) continue;
++					if (q[i].is_sf) {
++						struct xsfence *sf = nsfds ? sfd_of(fds[i].fd) : NULL;
++						if (sf && sf->id == q[i].id) sf->done = 1;
++						if ((fds[i].revents = fds[i].events & (POLLIN | POLLRDNORM))) ready++;
++					} else {
++						struct xfence *f = nfences ? fence_of(fds[i].fd) : NULL;
++						if (f && f->id == q[i].id) {
++							f->done = 1;
++							if (f->wfd >= 0) {
++								(void)!write(f->wfd, "s", 1);
++								close(f->wfd);
++								f->wfd = -1;
++							}
++						}
++					}
++				}
++				pthread_mutex_unlock(&lk);
+ 			}
+-			fprintf(stderr, "\n");
+ 		}
+-		pthread_mutex_unlock(&lk);
+ 		if (err) { errno = err; return -1; }
+ 		if (!n_sf && !pending) return poll(fds, n, timeout);	/* signalled pipe fences are readable now */
+ 		if (n_rest) {	/* not for sandbox fences: where there are any, SYS_poll is denied */
+@@ -568,15 +634,21 @@ int xnudrm_poll(struct pollfd *fds, nfds_t n, int timeout)
+ 			if (r > 0) ready += r;
+ 		}
+ 		if (ready) return ready;
++		if (timeout == 0) return 0;
+ 		clock_gettime(CLOCK_MONOTONIC, &now);
+-		long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+-		if (timeout >= 0 && ms >= timeout) return 0;
+-		/* each check stops the hosted CPU for one host call: back off exponentially up to 2 ms */
+-		struct timespec d = { 0, delay_ns };
+-		nanosleep(&d, NULL);
+-		if (delay_ns < 2000000) {
+-			delay_ns <<= 1;
+-			if (delay_ns > 2000000) delay_ns = 2000000;
++		long elapsed_ns = (now.tv_sec - t0.tv_sec) * 1000000000L + (now.tv_nsec - t0.tv_nsec);
++		if (timeout > 0 && elapsed_ns >= (long)timeout * 1000000L) return 0;
++		iter++;
++		/* Avoid XNU's ~940 us nanosleep timer-coalescing floor during the first 500 us */
++		if (elapsed_ns < 500000L) {
++			spin_pause_ns(20000);
++		} else {
++			struct timespec d = { 0, delay_ns };
++			nanosleep(&d, NULL);
++			if (delay_ns < 1000000) {
++				delay_ns <<= 1;
++				if (delay_ns > 1000000) delay_ns = 1000000;
++			}
+ 		}
+ 	}
+ }
+diff --git a/gpu/xnu-drm/xnudrm_proto.h b/gpu/xnu-drm/xnudrm_proto.h
+index ec345f6..9dc3a54 100644
+--- a/gpu/xnu-drm/xnudrm_proto.h
++++ b/gpu/xnu-drm/xnudrm_proto.h
+@@ -17,6 +17,8 @@
+ #define XNUDRM_CONNECT_TYPE 0x584e4452u	/* IOServiceOpen type of the bridge's user client: 'XNDR' */
+ /* status is a Linux errno; the ones a client tests by value (macOS numbers some differently: ETIME is 101 there) */
+ #define XNUDRM_ETIME 62
++/* arg1 flag on XNUDRM_FENCE_WAIT: close the fence in xnudrmd as soon as it signals */
++#define XNUDRM_FENCE_AUTOCLOSE (1ull << 63)
+ 
+ enum xnudrm_op {
+ 	XNUDRM_OPEN = 1,	/* -> client (a new DRM file on the render node); arg0 = XNUDRM_VERSION */
+diff --git a/gpu/xnu-drm/xnudrmd.c b/gpu/xnu-drm/xnudrmd.c
+index 2d1e5a2..060933a 100644
+--- a/gpu/xnu-drm/xnudrmd.c
++++ b/gpu/xnu-drm/xnudrmd.c
+@@ -42,6 +42,7 @@ static int virgl;
+ static int clients[MAX_CLIENTS];	/* DRM fd + 1 (0: free) */
+ static struct map { int client; void *va; size_t len; } maps[MAX_MAPS];
+ static struct fence { int client; int fd; } fences[MAX_FENCES];	/* fd + 1 */
++static int next_map = 1, next_fence = 1;
+ 
+ static uint8_t *msg, *rep;
+ #define PAYLOAD(m) ((m) + 8 + sizeof(struct xnudrm_hdr))
+@@ -120,9 +121,14 @@ static int do_ioctl(int fd, uint32_t client, uint32_t nr, uint8_t *p, uint32_t p
+ 		unptr_field(p, &a->command);
+ 		unptr_field(p, &a->bo_handles);
+ 		if (r == 0 && (a->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT)) {
+-			int i;
+-			for (i = 1; i < MAX_FENCES && fences[i].fd; i++) ;
+-			if (i == MAX_FENCES) { close(a->fence_fd); a->fence_fd = -1; return -EMFILE; }
++			int i = next_fence, scanned;
++			for (scanned = 0; scanned < MAX_FENCES - 1; scanned++) {
++				if (i >= MAX_FENCES) i = 1;
++				if (!fences[i].fd) break;
++				i++;
++			}
++			if (scanned == MAX_FENCES - 1) { close(a->fence_fd); a->fence_fd = -1; return -EMFILE; }
++			next_fence = i + 1;
+ 			fences[i].fd = a->fence_fd + 1;
+ 			fences[i].client = client;
+ 			a->fence_fd = i;	/* the fence's id */
+@@ -151,20 +157,22 @@ int xnudrmd_ranges(void *va, size_t len, struct xnudrm_range *rg, uint32_t *nr)
+ {
+ 	uint32_t maxr = (XNUDRM_MAX_MSG - sizeof(struct xnudrm_hdr)) / sizeof(*rg);
+ 	size_t i, n = len >> 12;
+-	uint64_t *pa;
++	uint64_t pa_stk[512], *pa = pa_stk;
+ 
+ 	for (i = 0; i < n; i++) (void)*(volatile uint8_t *)((uint8_t *)va + (i << 12));	/* fault every page in */
+-	pa = malloc(n * 8);
+-	if (!pa) return -ENOMEM;
++	if (n > 512) {
++		pa = malloc(n * 8);
++		if (!pa) return -ENOMEM;
++	}
+ 	struct xnu_hostcall_xlate x = { (uintptr_t)va, len, (uintptr_t)pa, n };
+-	if (ioctl(hc, XNU_HOSTCALL_XLATE, &x)) { int e = -errno; free(pa); return e; }
++	if (ioctl(hc, XNU_HOSTCALL_XLATE, &x)) { int e = -errno; if (pa != pa_stk) free(pa); return e; }
+ 	*nr = 0;
+ 	for (i = 0; i < n; i++) {
+ 		if (*nr && rg[*nr - 1].pa + rg[*nr - 1].len == pa[i]) { rg[*nr - 1].len += 4096; continue; }
+-		if (*nr == maxr) { free(pa); return -E2BIG; }
++		if (*nr == maxr) { if (pa != pa_stk) free(pa); return -E2BIG; }
+ 		rg[*nr].pa = pa[i]; rg[*nr].len = 4096; ++*nr;
+ 	}
+-	free(pa);
++	if (pa != pa_stk) free(pa);
+ 	return 0;
+ }
+ 
+@@ -174,12 +182,17 @@ static int do_map(int fd, uint32_t client, struct xnudrm_hdr *h, uint8_t *out, u
+ 	size_t len = (h->arg1 + 4095) & ~(size_t)4095;
+ 	struct xnudrm_range *rg = (void *)out;
+ 	uint32_t nr = 0;
+-	int id, r;
++	int id = next_map, scanned, r;
+ 	void *va;
+ 
+ 	if (!len) return -EINVAL;
+-	for (id = 1; id < MAX_MAPS && maps[id].va; id++) ;
+-	if (id == MAX_MAPS) return -ENOMEM;
++	for (scanned = 0; scanned < MAX_MAPS - 1; scanned++) {
++		if (id >= MAX_MAPS) id = 1;
++		if (!maps[id].va) break;
++		id++;
++	}
++	if (scanned == MAX_MAPS - 1) return -ENOMEM;
++	next_map = id + 1;
+ 	if (ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &m)) return -errno;
+ 	va = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
+ 	if (va == MAP_FAILED) return -errno;
+@@ -262,9 +275,13 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
+ 		struct fence *f = h->arg0 && h->arg0 < MAX_FENCES ? &fences[h->arg0] : NULL;
+ 		if (!f || !f->fd || f->client != (int)h->client) { st = -EINVAL; break; }
+ 		if (h->op == XNUDRM_FENCE_CLOSE) { close(f->fd - 1); f->fd = 0; break; }
++		int autoclose = (h->arg1 & XNUDRM_FENCE_AUTOCLOSE) != 0;
++		uint64_t wait_ns = h->arg1 & ~XNUDRM_FENCE_AUTOCLOSE;
++		if (wait_ns > 50000000ull) wait_ns = 50000000ull;	/* never hold the hosted CPU in a host call longer than 50 ms */
+ 		struct pollfd p = { .fd = f->fd - 1, .events = POLLIN };
+-		int ms = h->arg1 ? (int)((h->arg1 + 999999) / 1000000) : 0;
+-		int r = poll(&p, 1, ms > 50 ? 50 : ms);	/* never hold the hosted CPU in a host call longer than 50 ms */
++		struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)wait_ns };
++		int r = ppoll(&p, 1, &ts, NULL);
++		if (r > 0 && autoclose) { close(f->fd - 1); f->fd = 0; }
+ 		st = r < 0 ? -errno : r == 0 ? -XNUDRM_ETIME : 0;
+ 		break;
+ 	}
+diff --git a/scripts/mk-macvm-disk.sh b/scripts/mk-macvm-disk.sh
+index 957a2fe..1ea0045 100755
+--- a/scripts/mk-macvm-disk.sh
++++ b/scripts/mk-macvm-disk.sh
+@@ -169,8 +169,13 @@ sudo -n python3 scripts/extract-trustcache.py "$W/trustcache.bin" "$W/preboot"
+ grep -h -A1 ProductVersion "$W/sys/System/Library/CoreServices/SystemVersion.plist" | tr -d '\t\n'; echo
+ cleanup; trap - EXIT
+ t0=$(date +%s)
+-$V "rm -f /var/tmp/apfs.img /var/tmp/apfs.cow"
+-tar -C "$W" -cSf - mac.img | $V "rm -f /var/tmp/mac.img; tar -C /var/tmp -xSf -; ls -ls /var/tmp/mac.img; df -h /var/tmp | tail -1"
+-$V -put "$W/mac.conf" /var/tmp/mac.conf
+-$V -put "$W/trustcache.bin" /var/tmp/trustcache-mac.bin; $V "sudo mv /var/tmp/trustcache-mac.bin /lib/firmware/xnu/trustcache-mac.bin; ls -la /lib/firmware/xnu/trustcache-mac.bin"
++$V "sudo mount -a || true; rm -f /var/tmp/apfs.img /var/tmp/apfs.cow /var/tmp/pd.img"
++if $V "test -f /mnt/unxnu/unxnu/dist/macvm/mac.img" 2>/dev/null; then
++  echo "copying mac.img via VirtioFS shared memory (--sparse=always)..."
++  $V "rm -f /var/tmp/mac.img && cp --sparse=always /mnt/unxnu/unxnu/dist/macvm/mac.img /var/tmp/mac.img && cp -f /mnt/unxnu/unxnu/dist/macvm/mac.conf /var/tmp/mac.conf && sudo cp -f /mnt/unxnu/unxnu/dist/macvm/trustcache.bin /lib/firmware/xnu/trustcache-mac.bin && ls -ls /var/tmp/mac.img && df -h /var/tmp | tail -1 && ls -la /lib/firmware/xnu/trustcache-mac.bin"
++else
++  tar -C "$W" -cSf - mac.img | $V "rm -f /var/tmp/mac.img; tar -C /var/tmp -xSf -; ls -ls /var/tmp/mac.img; df -h /var/tmp | tail -1"
++  $V -put "$W/mac.conf" /var/tmp/mac.conf
++  $V -put "$W/trustcache.bin" /var/tmp/trustcache-mac.bin; $V "sudo mv /var/tmp/trustcache-mac.bin /lib/firmware/xnu/trustcache-mac.bin; ls -la /lib/firmware/xnu/trustcache-mac.bin"
++fi
+ echo "sent in $(( $(date +%s) - t0 ))s"
+diff --git a/scripts/vm.sh b/scripts/vm.sh
+index 19ec0cb..c592f3c 100755
+--- a/scripts/vm.sh
++++ b/scripts/vm.sh
+@@ -2,9 +2,28 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ # On the macOS host: run a command (or a script with -s FILE) in the xnupoc VM.
+ W="$(cd "$(dirname "$0")/../.." && pwd)"   # the session work dir (vmkey, vm.ip)
+-# nothing in the repository makes these two: say so here, not as "cat: .../vm.ip: No such file or directory"
+-[ -s "$W/vm.ip" ] && [ -e "$W/vmkey" ] || { echo "scripts/vm.sh: needs $W/vm.ip (the Linux VM's address: \`tart ip xnupoc\`; under scripts/krun-vm.sh 127.0.0.1, with its SSH_PORT, 2223, in $W/vm.port) and $W/vmkey (an ssh key the VM's admin user accepts)" >&2; exit 1; }
+-ip=$(cat "$W/vm.ip"); port=$(cat "$W/vm.port" 2>/dev/null || echo 22)	# vm.port: 2223 when the VM runs under krunkit (gvproxy)
++TART="/opt/homebrew/bin/tart"
++if [ -x "$TART" ] && "$TART" list 2>/dev/null | awk '$2=="xnupoc" && $NF=="running"{found=1} END{exit !found}'; then
++  if [ "${1:-}" = -s ]; then exec "$TART" exec -i xnupoc bash -s < "$2"; fi
++  if [ "${1:-}" = -put ]; then
++    if [ -d "$2" ]; then
++      tar -C "$(dirname "$2")" -cf - "$(basename "$2")" | "$TART" exec -i xnupoc bash -c "mkdir -p \"\$(dirname '$3')\" && tar -C \"\$(dirname '$3')\" -xf -"
++      exit $?
++    fi
++    exec "$TART" exec -i xnupoc bash -c "cat > '$3'" < "$2"
++  fi
++  if [ "${1:-}" = -get ]; then
++    exec "$TART" exec xnupoc cat "$2" > "$3"
++  fi
++  if [ -t 0 ]; then
++    exec "$TART" exec xnupoc bash -c "$*"
++  else
++    exec "$TART" exec -i xnupoc bash -c "$*"
++  fi
++fi
++# Fallback to SSH when not running under Tart VirtioSocket
++[ -s "$W/vm.ip" ] && [ -e "$W/vmkey" ] || { echo "scripts/vm.sh: needs running tart VM 'xnupoc' or $W/vm.ip + $W/vmkey" >&2; exit 1; }
++ip=$(cat "$W/vm.ip"); port=$(cat "$W/vm.port" 2>/dev/null || echo 22)
+ O=(-o Port=$port -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ServerAliveInterval=30 -o LogLevel=ERROR -i "$W/vmkey")
+ if [ "$1" = -s ]; then exec ssh "${O[@]}" admin@$ip bash -s < "$2"; fi
+ if [ "$1" = -put ]; then exec scp -O "${O[@]}" -r "$2" admin@$ip:"$3"; fi
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index 3d9b653..b306cbd 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -86,6 +86,7 @@ fi
+ bash scripts/vm-net-up.sh
+ 
+ # the hosted system's files on the host: console and input queues, the framebuffer xnu.ko writes, the keystore
++mkdir -p "$(dirname "$FB_DUMP")" 2>/dev/null || sudo mkdir -p -m 1777 "$(dirname "$FB_DUMP")"
+ : > "$CONSOLE_IN"; : > "$INPUT_IN"; : > "$FB_DUMP"
+ rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
+ # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
+@@ -125,7 +126,7 @@ sudo systemctl reset-failed xnudrmd 2>/dev/null || true
+ if [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
+   make -s -C gpu/xnu-drm >/dev/null
+   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
+-  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
++  sudo systemd-run -q --unit xnudrmd --collect -p Nice=-20 ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+   DRM_READY=0
+   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
+   for _ in $(seq 1 100); do
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 2a578cd..6cab9a7 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -207,6 +207,7 @@ static int uuid_ok(const char *s)
+ 	return i == 36 && !s[i];
+ }
+ static void *in_file; static fki_u64 in_off;
++static int drm_fb_mapped;
+ struct xnu_world xnu_W;
+ 
+ static void logs(const char *s) { fki_log(s, x_strlen(s)); }
+@@ -901,7 +902,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
+ 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+ 		if (!q) return 0;
+ 		q->result = 0;
+-		if (in_file && q->len >= 8) {
++		if (!drm_fb_mapped && in_file && q->len >= 8) {
+ 			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
+ 			if (n > 0) { n &= ~7L; in_off += n; q->result = n; }
+ 		}
+@@ -923,7 +924,51 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
+ 	}
+ 	if (call == LINUX64_CALL_HOSTCALL) {		/* host call: q->result = the reply's length or -errno */
+ 		struct linux64_hostcall_req *q = (struct linux64_hostcall_req *)a1;
+-		if (q) q->result = fki_hostcall(q->req, (unsigned long)q->len, q->reply, (unsigned long)q->max);
++		if (!q) return 0;
++		long r = fki_hostcall(q->req, (unsigned long)q->len, q->reply, (unsigned long)q->max);
++		if (r < 0 && q->req && q->reply && q->len >= 32 && q->max >= 32) {
++			struct {
++				u32_t magic, op, client;
++				int status;
++				u64_t arg0, arg1;
++				u32_t payload_len, pad;
++			} hdr;
++			x_memcpy(&hdr, q->req, sizeof(hdr));
++			if (hdr.magic == 0x4d52444eU /* 'NDRM' */) {
++				if (hdr.op == 1U /* XNUDRM_OPEN */) {
++					hdr.client = 1U; hdr.status = 0; hdr.payload_len = 0;
++					x_memcpy(q->reply, &hdr, sizeof(hdr));
++					r = (long)sizeof(hdr);
++				} else if (hdr.op == 2U /* XNUDRM_CLOSE */ || hdr.op == 5U /* XNUDRM_UNMAP */) {
++					drm_fb_mapped = 0;
++					hdr.status = 0; hdr.payload_len = 0;
++					x_memcpy(q->reply, &hdr, sizeof(hdr));
++					r = (long)sizeof(hdr);
++				} else if (hdr.op == 4U /* XNUDRM_MAP */ && hdr.arg0 == 0xfb00ULL && fb_off && FB_SIZE) {
++					struct { u64_t pa, len; } rg = { img.region.pa + fb_off, (FB_SIZE + 0x3fffULL) & ~0x3fffULL };
++					if (q->max >= sizeof(hdr) + sizeof(rg)) {
++						drm_fb_mapped = 1;
++						hdr.status = 0; hdr.arg0 = 1ULL; hdr.payload_len = sizeof(rg);
++						x_memcpy(q->reply, &hdr, sizeof(hdr));
++						x_memcpy((unsigned char *)q->reply + sizeof(hdr), &rg, sizeof(rg));
++						r = (long)(sizeof(hdr) + sizeof(rg));
++					}
++				} else if (hdr.op == 3U /* XNUDRM_IOCTL */ && hdr.arg0 == 0x554e5801ULL) {
++					unsigned long max_b = q->max > sizeof(hdr) ? (unsigned long)(q->max - sizeof(hdr)) & ~7UL : 0;
++					if (max_b > 256UL) max_b = 256UL;
++					long n = (in_file && max_b >= 8)
++						? fki_file_rw(in_file, 0, (unsigned char *)q->reply + sizeof(hdr), max_b, in_off)
++						: 0;
++					if (n > 0) { n &= ~7L; in_off += (fki_u64)n; } else { n = 0; }
++					hdr.status = 0;
++					hdr.arg0 = (u64_t)(n / 8);
++					hdr.payload_len = (u32_t)n;
++					x_memcpy(q->reply, &hdr, sizeof(hdr));
++					r = (long)sizeof(hdr) + n;
++				}
++			}
++		}
++		q->result = r;
+ 		return 0;
+ 	}
+ 	if (call == LINUX64_CALL_DISK_SIZE) {		/* the block disk's size in bytes into *a1, 0 when there is none */
+@@ -1595,11 +1640,27 @@ static void *fb_thread;
+ static int fb_fn(void *arg)
+ {
+ 	void *f = fki_file_open(fb_dump, 1, 0);
++	u64_t last_hash = 0;
++	unsigned int tick = 0;
+ 	(void)arg;
+ 	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
+ 	while (!fki_thread_should_stop()) {
+-		fki_msleep(fb_dump_ms);
+-		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
++		unsigned int sleep_ms = fb_dump_ms > 0 ? (unsigned int)fb_dump_ms : 16U;
++		fki_usleep(sleep_ms * 1000U);
++		if (!FB_SIZE) continue;
++		const u64_t *w = (const u64_t *)((const unsigned char *)img.region.va + fb_off);
++		u64_t nwords = FB_SIZE >> 3;
++		/* Fast stride-4 hash (~50 us for 4 MiB) + full 8-byte sweep every 16 frames (~250 ms) */
++		unsigned int step = ((++tick & 15U) == 0U) ? 1U : 4U;
++		u64_t h = 0xcbf29ce484222325ULL ^ step;
++		for (u64_t i = 0; i < nwords; i += step) {
++			h ^= w[i];
++			h *= 0x100000001b3ULL;
++		}
++		if (h == last_hash && (tick & 15U) != 1U)
++			continue;
++		last_hash = h;
++		fki_file_pwrite(f, (const unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+ 	}
+ 	fki_file_close(f);
+ 	return 0;

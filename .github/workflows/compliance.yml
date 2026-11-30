@@ -1,0 +1,48 @@
+name: Repository Compliance & Syntax Gate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  compliance-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (shallow, without submodules)
+        uses: actions/checkout@v4
+
+      - name: Verify zero proprietary blobs, disk images, or oversized binaries
+        run: |
+          set -euo pipefail
+          FORBIDDEN=$(git ls-files | grep -Ev '\.(sh|md|patch|yml|js|mjs|c|h|py|json|txt)$' | grep -Ei '\.(ipsw|im4p|dmg|pkg|raw|img|qcow2|ips|wasm|dylib|so|ko|a|o|bin)$|kernelcache|trustcache|kc-apple|kc-free|^vmkey' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "ERROR: Forbidden binary or proprietary artifact tracked in Git:"
+            echo "$FORBIDDEN"
+            exit 1
+          fi
+
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            sz=$(wc -c < "$f")
+            if [ "$sz" -gt 2097152 ]; then
+              echo "ERROR: Tracked file '$f' exceeds 2 MiB ($sz bytes)"
+              exit 1
+            fi
+          done < <(git ls-files)
+
+      - name: Scan tracked files for private keys or local home paths
+        run: |
+          set -euo pipefail
+          if git grep -En 'BEGIN (RSA|OPENSSH|EC|PRIVATE) KEY|/Users/[A-Za-z0-9_-]+/' -- ':!.github/workflows/compliance.yml'; then
+            echo "ERROR: Private key or hardcoded local macOS user path detected!"
+            exit 1
+          fi
+
+      - name: Validate JavaScript syntax
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          node --check server.mjs
+          node --check cli.mjs
+          node --check web/xnu-worker.mjs

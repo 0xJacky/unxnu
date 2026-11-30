@@ -1,0 +1,8 @@
+[submodule "unkernel"]
+	path = unkernel
+	url = https://github.com/pithings/unkernel.git
+	ignore = dirty
+[submodule "xnulinux"]
+	path = xnulinux
+	url = https://github.com/AFK-surf/xnulinux.git
+	ignore = dirty

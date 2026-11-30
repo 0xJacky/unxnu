@@ -1,0 +1,631 @@
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_command_buffer.c build/krun-src/virgl/src/venus/vkr_command_buffer.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_command_buffer.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_command_buffer.c	2026-11-30 00:07:52
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_command_buffer.h"
++#include "vkr_pipeline.h"
+ 
+ #include "vkr_command_buffer_gen.h"
+ 
+@@ -143,6 +144,12 @@
+ vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdBindPipeline *args)
+ {
++   struct vkr_pipeline *pipeline = (struct vkr_pipeline *)(uintptr_t)args->pipeline;
++   if (pipeline && pipeline->base.handle.pipeline == VK_NULL_HANDLE) {
++      vkr_log("ignoring vkCmdBindPipeline for failed pipeline object %" PRIu64,
++              pipeline->base.id);
++      return;
++   }
+    VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
+ }
+ 
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.c build/krun-src/virgl/src/venus/vkr_context.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_context.c	2026-11-30 12:31:37
+@@ -434,7 +434,25 @@
+    ctx->wait_ring.id = ring->id;
+    ctx->wait_ring.seqno = ring_seqno;
+    while (ok && !vkr_seqno_ge(vkr_ring_load_head(ring), ring_seqno)) {
+-      ok = cnd_wait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex) == thrd_success;
++      if (!ring->started || vkr_context_get_fatal(ctx) ||
++          (atomic_load_explicit(ring->control.status, memory_order_acquire) &
++           VK_RING_STATUS_FATAL_BIT_MESA)) {
++         ok = false;
++         break;
++      }
++      struct timespec ts;
++      if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
++         ts.tv_nsec += 50000000L; /* 50 ms poll guard against missed wakeups */
++         if (ts.tv_nsec >= 1000000000L) {
++            ts.tv_sec += 1;
++            ts.tv_nsec -= 1000000000L;
++         }
++         int w = cnd_timedwait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex, &ts);
++         if (w != thrd_success && w != thrd_timeout)
++            ok = false;
++      } else {
++         ok = cnd_wait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex) == thrd_success;
++      }
+    }
+    ctx->wait_ring.id = 0;
+    mtx_unlock(&ctx->wait_ring.mutex);
+@@ -679,7 +697,7 @@
+    if (!ctx->resource_table)
+       goto err_ctx_resource_table;
+ 
+-   vkr_cs_decoder_init(&ctx->decoder, &ctx->cs_fatal_error, ctx->object_table);
++   vkr_cs_decoder_init(&ctx->decoder, &ctx->cs_fatal_error, ctx->object_table, &ctx->object_mutex);
+    if (vkr_cs_encoder_init(&ctx->encoder, &ctx->cs_fatal_error))
+       goto err_cs_encoder_init;
+ 
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.h build/krun-src/virgl/src/venus/vkr_context.h
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_context.h	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_context.h	2026-11-30 13:08:42
+@@ -189,14 +189,20 @@
+ vkr_context_free_object(struct hash_entry *entry);
+ 
+ static inline void
+-vkr_context_add_object(struct vkr_context *ctx, struct vkr_object *obj)
++vkr_context_add_object_locked(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+    assert(vkr_is_recognized_object_type(obj->type));
+    assert(obj->id);
+ 
+-   mtx_lock(&ctx->object_mutex);
+    assert(!_mesa_hash_table_search(ctx->object_table, &obj->id));
+    _mesa_hash_table_insert(ctx->object_table, &obj->id, obj);
++}
++
++static inline void
++vkr_context_add_object(struct vkr_context *ctx, struct vkr_object *obj)
++{
++   mtx_lock(&ctx->object_mutex);
++   vkr_context_add_object_locked(ctx, obj);
+    mtx_unlock(&ctx->object_mutex);
+ }
+ 
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.c build/krun-src/virgl/src/venus/vkr_cs.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_cs.c	2026-11-30 12:30:13
+@@ -52,11 +52,13 @@
+ void
+ vkr_cs_decoder_init(struct vkr_cs_decoder *dec,
+                     bool *fatal_error,
+-                    const struct hash_table *object_table)
++                    const struct hash_table *object_table,
++                    mtx_t *object_mutex)
+ {
+    memset(dec, 0, sizeof(*dec));
+    dec->fatal_error = fatal_error;
+    dec->object_table = object_table;
++   dec->object_mutex = object_mutex;
+ }
+ 
+ void
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.h build/krun-src/virgl/src/venus/vkr_cs.h
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_cs.h	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_cs.h	2026-11-30 12:30:12
+@@ -61,6 +61,7 @@
+ 
+ struct vkr_cs_decoder {
+    const struct hash_table *object_table;
++   mtx_t *object_mutex;
+ 
+    bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+@@ -140,7 +141,8 @@
+ void
+ vkr_cs_decoder_init(struct vkr_cs_decoder *dec,
+                     bool *fatal_error,
+-                    const struct hash_table *object_table);
++                    const struct hash_table *object_table,
++                    mtx_t *object_mutex);
+ 
+ void
+ vkr_cs_decoder_fini(struct vkr_cs_decoder *dec);
+@@ -225,9 +227,13 @@
+    if (!id)
+       return NULL;
+ 
++   if (dec->object_mutex)
++      mtx_lock(dec->object_mutex);
+    const struct hash_entry *entry =
+       _mesa_hash_table_search((struct hash_table *)dec->object_table, &id);
+    obj = likely(entry) ? entry->data : NULL;
++   if (dec->object_mutex)
++      mtx_unlock(dec->object_mutex);
+    if (unlikely(!obj || obj->type != type)) {
+       if (obj)
+          vkr_log("object %" PRIu64 " has type %d, not %d", id, obj->type, type);
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.c build/krun-src/virgl/src/venus/vkr_device.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_device.c	2026-11-30 13:10:02
+@@ -148,6 +148,7 @@
+    list_inithead(&dev->free_syncs);
+ 
+    list_inithead(&dev->objects);
++   atomic_init(&dev->lost, false);
+ 
+    list_add(&dev->base.track_head, &physical_dev->devices);
+ 
+@@ -185,7 +186,12 @@
+       vk->DestroyEvent(device, obj->handle.event, NULL);
+       break;
+    case VK_OBJECT_TYPE_QUERY_POOL:
++#ifdef __APPLE__
++      if (!vkr_device_is_lost(dev))
++         vk->DestroyQueryPool(device, obj->handle.query_pool, NULL);
++#else
+       vk->DestroyQueryPool(device, obj->handle.query_pool, NULL);
++#endif
+       break;
+    case VK_OBJECT_TYPE_BUFFER_VIEW:
+       vk->DestroyBufferView(device, obj->handle.buffer_view, NULL);
+@@ -206,7 +212,8 @@
+       vk->DestroyRenderPass(device, obj->handle.render_pass, NULL);
+       break;
+    case VK_OBJECT_TYPE_PIPELINE:
+-      vk->DestroyPipeline(device, obj->handle.pipeline, NULL);
++      if (obj->handle.pipeline != VK_NULL_HANDLE)
++         vk->DestroyPipeline(device, obj->handle.pipeline, NULL);
+       break;
+    case VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT:
+       vk->DestroyDescriptorSetLayout(device, obj->handle.descriptor_set_layout, NULL);
+@@ -255,9 +262,25 @@
+    if (!LIST_IS_EMPTY(&dev->objects))
+       vkr_log("destroying device with valid objects");
+ 
++   /* Stop all vkr-queue submission threads BEFORE waiting for device idle and
++    * destroying buffers/images/query pools; otherwise an in-flight vkr-queue
++    * thread can call vkQueueSubmit referencing resources destroyed below,
++    * triggering kIOGPUCommandBufferCallbackErrorInvalidResource and a UAF in
++    * MoltenVK's async MVKCommandEncoder::finishQueries() completion handler. */
++   struct vkr_queue *queue, *queue_tmp;
++   LIST_FOR_EACH_ENTRY_SAFE (queue, queue_tmp, &dev->queues, base.track_head)
++      vkr_queue_destroy(ctx, queue);
++
+    VkResult result = vk->DeviceWaitIdle(device);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      vkr_device_set_lost(dev);
+       vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
++#ifdef __APPLE__
++      /* Allow IOGPUNotificationQueue async didComplete blocks to drain on macOS */
++      const struct timespec drain_ts = { .tv_sec = 0, .tv_nsec = 150000000L };
++      nanosleep(&drain_ts, NULL);
++#endif
++   }
+ 
+    if (!LIST_IS_EMPTY(&dev->objects)) {
+       struct vkr_object *obj, *obj_tmp;
+@@ -265,10 +288,6 @@
+          vkr_device_object_destroy(ctx, dev, obj);
+    }
+ 
+-   struct vkr_queue *queue, *queue_tmp;
+-   LIST_FOR_EACH_ENTRY_SAFE (queue, queue_tmp, &dev->queues, base.track_head)
+-      vkr_queue_destroy(ctx, queue);
+-
+    struct vkr_queue_sync *sync, *sync_tmp;
+    LIST_FOR_EACH_ENTRY_SAFE (sync, sync_tmp, &dev->free_syncs, head) {
+       vk->DestroyFence(dev->base.handle.device, sync->fence, NULL);
+@@ -277,7 +296,12 @@
+ 
+    mtx_destroy(&dev->free_sync_mutex);
+ 
++#ifdef __APPLE__
++   if (!vkr_device_is_lost(dev))
++      vk->DestroyDevice(device, NULL);
++#else
+    vk->DestroyDevice(device, NULL);
++#endif
+ 
+    list_del(&dev->base.track_head);
+ 
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.h build/krun-src/virgl/src/venus/vkr_device.h
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_device.h	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_device.h	2026-11-30 13:08:44
+@@ -25,9 +25,29 @@
+    struct list_head free_syncs;
+ 
+    struct list_head objects;
++   atomic_bool lost;
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
++static inline void
++vkr_device_set_lost(struct vkr_device *dev)
++{
++   atomic_store_explicit(&dev->lost, true, memory_order_release);
++}
++
++static inline bool
++vkr_device_is_lost(const struct vkr_device *dev)
++{
++   return atomic_load_explicit(&dev->lost, memory_order_acquire);
++}
++
++static inline void
++vkr_device_check_result_lost(struct vkr_device *dev, VkResult result)
++{
++   if (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
++      vkr_device_set_lost(dev);
++}
++
+ void
+ vkr_context_init_device_dispatch(struct vkr_context *ctx);
+ 
+@@ -57,10 +77,11 @@
+                       struct vkr_device *dev,
+                       struct vkr_object *obj)
+ {
+-   vkr_context_add_object(ctx, obj);
+-
+    assert(vkr_device_should_track_object(obj));
++   mtx_lock(&ctx->object_mutex);
++   vkr_context_add_object_locked(ctx, obj);
+    list_add(&obj->track_head, &dev->objects);
++   mtx_unlock(&ctx->object_mutex);
+ }
+ 
+ static inline void
+@@ -69,10 +90,12 @@
+                          struct vkr_object *obj)
+ {
+    assert(vkr_device_should_track_object(obj));
++   mtx_lock(&ctx->object_mutex);
+    list_del(&obj->track_head);
+ 
+    /* this frees obj */
+-   vkr_context_remove_object(ctx, obj);
++   vkr_context_remove_object_locked(ctx, obj);
++   mtx_unlock(&ctx->object_mutex);
+ }
+ 
+ #endif /* VKR_DEVICE_H */
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_pipeline.c build/krun-src/virgl/src/venus/vkr_pipeline.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_pipeline.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_pipeline.c	2026-11-30 00:07:52
+@@ -104,17 +104,66 @@
+ }
+ 
+ static void
++vkr_pipeline_register_tombstones(struct vkr_context *ctx,
++                                 struct vkr_device *dev,
++                                 uint32_t count,
++                                 const vkr_object_id *ids,
++                                 VkResult result,
++                                 const char *op)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      if (!ids[i])
++         continue;
++      if (vkr_context_get_object(ctx, ids[i]))
++         continue;
++      struct vkr_pipeline *obj = calloc(1, sizeof(*obj));
++      if (!obj)
++         continue;
++      obj->base.id = ids[i];
++      obj->base.type = VK_OBJECT_TYPE_PIPELINE;
++      obj->base.handle.pipeline = VK_NULL_HANDLE;
++      list_inithead(&obj->base.track_head);
++      vkr_device_add_object(ctx, dev, &obj->base);
++      vkr_log("%s failed (%d); registered tombstone for pipeline object %" PRIu64,
++              op, result, ids[i]);
++   }
++}
++
++static void
+ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+                                        struct vn_command_vkCreateGraphicsPipelines *args)
+ {
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
++   vkr_object_id stack_ids[16];
++   vkr_object_id *ids = args->createInfoCount <= ARRAY_SIZE(stack_ids)
++                           ? stack_ids
++                           : malloc(sizeof(*ids) * args->createInfoCount);
++   if (ids) {
++      for (uint32_t i = 0; i < args->createInfoCount; i++) {
++         ids[i] = vkr_cs_handle_load_id((const void **)&args->pPipelines[i],
++                                        VK_OBJECT_TYPE_PIPELINE);
++      }
++   }
+ 
+-   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   VkResult res = vkr_graphics_pipeline_create_array(ctx, args, &arr);
++   if (res < VK_SUCCESS) {
++      if (ids)
++         vkr_pipeline_register_tombstones(ctx, dev, args->createInfoCount, ids, res,
++                                          "vkCreateGraphicsPipelines");
++      if (ids && ids != stack_ids)
++         free(ids);
+       return;
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   if (ids) {
++      vkr_pipeline_register_tombstones(ctx, dev, args->createInfoCount, ids, res,
++                                       "vkCreateGraphicsPipelines");
++      if (ids != stack_ids)
++         free(ids);
++   }
+ }
+ 
+ static void
+@@ -124,18 +173,50 @@
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
++   vkr_object_id stack_ids[16];
++   vkr_object_id *ids = args->createInfoCount <= ARRAY_SIZE(stack_ids)
++                           ? stack_ids
++                           : malloc(sizeof(*ids) * args->createInfoCount);
++   if (ids) {
++      for (uint32_t i = 0; i < args->createInfoCount; i++) {
++         ids[i] = vkr_cs_handle_load_id((const void **)&args->pPipelines[i],
++                                        VK_OBJECT_TYPE_PIPELINE);
++      }
++   }
+ 
+-   if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   VkResult res = vkr_compute_pipeline_create_array(ctx, args, &arr);
++   if (res < VK_SUCCESS) {
++      if (ids)
++         vkr_pipeline_register_tombstones(ctx, dev, args->createInfoCount, ids, res,
++                                          "vkCreateComputePipelines");
++      if (ids && ids != stack_ids)
++         free(ids);
+       return;
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   if (ids) {
++      vkr_pipeline_register_tombstones(ctx, dev, args->createInfoCount, ids, res,
++                                       "vkCreateComputePipelines");
++      if (ids != stack_ids)
++         free(ids);
++   }
+ }
+ 
+ static void
+ vkr_dispatch_vkDestroyPipeline(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkDestroyPipeline *args)
+ {
+-   vkr_pipeline_destroy_and_remove(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_pipeline *obj = (struct vkr_pipeline *)(uintptr_t)args->pipeline;
++   if (obj && obj->base.handle.pipeline == VK_NULL_HANDLE) {
++      vkr_log("ignoring vkDestroyPipeline for failed pipeline object %" PRIu64,
++              obj->base.id);
++      vkr_device_remove_object(ctx, dev, &obj->base);
++      return;
++   }
++   vkr_pipeline_destroy_and_remove(ctx, args);
+ }
+ 
+ void
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_query_pool.c build/krun-src/virgl/src/venus/vkr_query_pool.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_query_pool.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_query_pool.c	2026-11-30 13:08:47
+@@ -6,6 +6,7 @@
+ #include "vkr_query_pool.h"
+ 
+ #include "vkr_query_pool_gen.h"
++#include "vkr_queue.h"
+ 
+ static void
+ vkr_dispatch_vkCreateQueryPool(struct vn_dispatch_context *dispatch,
+@@ -18,6 +19,36 @@
+ vkr_dispatch_vkDestroyQueryPool(struct vn_dispatch_context *dispatch,
+                                 struct vn_command_vkDestroyQueryPool *args)
+ {
++#ifdef __APPLE__
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_query_pool *obj = vkr_query_pool_from_handle(args->queryPool);
++   if (!obj)
++      return;
++
++   if (!vkr_device_is_lost(dev)) {
++      struct vn_device_proc_table *vk = &dev->proc_table;
++      struct vkr_queue *queue;
++      LIST_FOR_EACH_ENTRY (queue, &dev->queues, base.track_head) {
++         mtx_lock(&queue->vk_mutex);
++         VkResult qres = vk->QueueWaitIdle(queue->base.handle.queue);
++         mtx_unlock(&queue->vk_mutex);
++         if (qres != VK_SUCCESS) {
++            vkr_device_set_lost(dev);
++            break;
++         }
++      }
++   }
++
++   if (vkr_device_is_lost(dev)) {
++      /* On MoltenVK, when a VkDevice is lost, IOGPUNotificationQueue may still
++       * dispatch pending MTLCommandBuffer completion blocks calling
++       * MVKCommandEncoder::finishQueries() on raw MVKQueryPool pointers.
++       * Remove Venus tracking without deleting the host MVKQueryPool. */
++      vkr_device_remove_object(ctx, dev, &obj->base);
++      return;
++   }
++#endif
+    vkr_query_pool_destroy_and_remove(dispatch->data, args);
+ }
+ 
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_queue.c build/krun-src/virgl/src/venus/vkr_queue.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_queue.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_queue.c	2026-11-30 13:10:00
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "vkr_queue.h"
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
+ 
+ #include "venus-protocol/vn_protocol_renderer_queue.h"
+ 
+@@ -92,9 +95,10 @@
+    VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
+    mtx_unlock(&queue->vk_mutex);
+ 
+-   if (result == VK_ERROR_DEVICE_LOST) {
++   if (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
++      vkr_device_set_lost(dev);
+       sync->device_lost = true;
+-      vkr_log("sync submit hit device lost for fence_id %" PRIu64, fence_id);
++      vkr_log("sync submit hit device lost (%d) for fence_id %" PRIu64, result, fence_id);
+    } else if (result != VK_SUCCESS) {
+       vkr_device_free_queue_sync(dev, sync);
+       vkr_log("sync submit failed (vk ret %d) for fence_id %" PRIu64, result, fence_id);
+@@ -158,6 +162,9 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+@@ -178,6 +185,7 @@
+       } else {
+          result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
+                                     ns_per_sec * 3);
++         vkr_device_check_result_lost(dev, result);
+       }
+ 
+       mtx_lock(&queue->sync_thread.mutex);
+@@ -379,6 +387,7 @@
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   vkr_device_check_result_lost(queue->device, args->ret);
+ }
+ 
+ static void
+@@ -394,6 +403,7 @@
+    args->ret =
+       vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   vkr_device_check_result_lost(queue->device, args->ret);
+ }
+ 
+ static void
+@@ -418,6 +428,7 @@
+    args->ret =
+       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   vkr_device_check_result_lost(queue->device, args->ret);
+ }
+ 
+ static void
+@@ -454,6 +465,8 @@
+ 
+    vn_replace_vkGetFenceStatus_args_handle(args);
+    args->ret = vk->GetFenceStatus(args->device, args->fence);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_device_set_lost(dev);
+ }
+ 
+ static void
+@@ -466,6 +479,8 @@
+    vn_replace_vkWaitForFences_args_handle(args);
+    args->ret = vk->WaitForFences(args->device, args->fenceCount, args->pFences,
+                                  args->waitAll, args->timeout);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_device_set_lost(dev);
+ }
+ 
+ static void
+diff -ruN /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_ring.c build/krun-src/virgl/src/venus/vkr_ring.c
+--- /var/folders/kk/62n7rtrs1792s4grxs29qwz80000gn/T/tmp.7i24jlJ7Qa/virglrenderer-0.10.4e-krunkit/src/venus/vkr_ring.c	2025-10-28 18:45:33
++++ build/krun-src/virgl/src/venus/vkr_ring.c	2026-11-30 12:30:17
+@@ -7,6 +7,9 @@
+ 
+ #include <stdio.h>
+ #include <time.h>
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
+ 
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+ 
+@@ -128,7 +131,7 @@
+    if (!ring->cmd)
+       goto err_cmd_malloc;
+ 
+-   vkr_cs_decoder_init(&ring->decoder, &ctx->cs_fatal_error, ctx->object_table);
++   vkr_cs_decoder_init(&ring->decoder, &ctx->cs_fatal_error, ctx->object_table, &ctx->object_mutex);
+    if (vkr_cs_encoder_init(&ring->encoder, &ctx->cs_fatal_error))
+       goto err_cs_encoder_init;
+ 
+@@ -181,11 +184,29 @@
+ static void
+ vkr_ring_relax(uint32_t *iter)
+ {
+-   /* TODO do better */
++   (*iter)++;
++#ifdef __APPLE__
++   /* Spin briefly (~20 us) with ARM64 yield, then cap sleep at 25 us under
++    * QOS_CLASS_USER_INTERACTIVE (zero Darwin timer-coalescing slack) until
++    * idle_timeout parks the thread on ring->cond (0% idle CPU). */
++   if (*iter < 64u) {
++      for (int k = 0; k < 32; k++)
++         __asm__ volatile("yield" ::: "memory");
++      return;
++   }
++   uint32_t shift = util_last_bit(*iter) - 7;
++   uint32_t us = 10u << (shift < 2u ? shift : 2u);
++   if (us > 25u)
++      us = 25u;
++   const struct timespec ts = {
++      .tv_sec = 0,
++      .tv_nsec = (long)us * 1000L,
++   };
++   nanosleep(&ts, NULL);
++#else
+    const uint32_t busy_wait_order = 4;
+    const uint32_t base_sleep_us = 10;
+ 
+-   (*iter)++;
+    if (*iter < (1u << busy_wait_order)) {
+       thrd_yield();
+       return;
+@@ -197,9 +218,6 @@
+       .tv_sec = us / 1000000,
+       .tv_nsec = (us % 1000000) * 1000,
+    };
+-#ifdef __APPLE__
+-   nanosleep(&ts, NULL);
+-#else
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+ #endif
+ }
+@@ -246,6 +264,9 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+    uint64_t last_submit = vkr_ring_now();
+    uint32_t relax_iter = 0;
+@@ -300,6 +321,10 @@
+ 
+    if (ret < 0)
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++
++   mtx_lock(&ctx->wait_ring.mutex);
++   cnd_broadcast(&ctx->wait_ring.cond);
++   mtx_unlock(&ctx->wait_ring.mutex);
+ 
+    return ret;
+ }

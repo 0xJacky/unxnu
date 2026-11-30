@@ -1,0 +1,39 @@
+# ==============================================================================
+# UnXNU Compliance & Build Ignore Rules
+# Strictly prevents staging Apple proprietary binaries, VM disk images, SSH keys,
+# or large local build toolchains to any public Git repository.
+# ==============================================================================
+
+# 1. Build outputs & Apple proprietary IPSW / kernelcache / macOS disk artifacts (NEVER DISTRIBUTE)
+dist/
+*.wasm
+*.ipsw
+*.im4p
+*kernelcache*
+*trustcache*
+mac.img
+mac.conf
+
+# 2. Local VM raw disks, runtime state, sockets, logs, and SSH credentials
+standalone/
+vmkey
+vmkey.pub
+vm.ip
+*.raw
+*.img
+*.qcow2
+*.ips
+*.log
+
+# 3. Local toolchains, intermediate build trees, and caches
+build/
+tools/
+scratch_bench
+dist/*.o
+node_modules/
+.zig-cache/
+zig-out/
+target/
+__pycache__/
+*.pyc
+.DS_Store
