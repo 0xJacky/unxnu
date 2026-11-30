@@ -68,13 +68,14 @@ if [ "$(uname -s)" = "Darwin" ]; then
     echo "[ok] XnuPVG.kext compiled cleanly (-arch arm64e -mkernel -Werror, AppleARMIODevice static_assert verified)."
   fi
 
-  # Extract pvg_bridge.{h,m} from patch 04 into TMP_MAC so CI runs without needing build/krun-src/
+  # Extract pvg_bridge.{h,m} directly from patch 04 into an isolated temp git dir
   mkdir -p "$TMP_MAC/pvg_inc"
-  git apply --directory="$TMP_MAC/pvg_inc" --include='src/vmm/src/macos/pvg_bridge.*' "$ROOT_DIR/patches/04-libkrun-pvg-host-metal.patch"
+  (
+    cd "$TMP_MAC/pvg_inc"
+    git init -q
+    git apply --include='src/vmm/src/macos/pvg_bridge.*' "$ROOT_DIR/patches/04-libkrun-pvg-host-metal.patch"
+  )
   PVG_INC_DIR="$TMP_MAC/pvg_inc/src/vmm/src/macos"
-  if [ ! -f "$PVG_INC_DIR/pvg_bridge.m" ] && [ -f "$ROOT_DIR/build/krun-src/libkrun/src/vmm/src/macos/pvg_bridge.m" ]; then
-    PVG_INC_DIR="$ROOT_DIR/build/krun-src/libkrun/src/vmm/src/macos"
-  fi
   xcrun -sdk macosx clang -x objective-c -fobjc-arc -O2 -Wall -Wextra \
     -I "$PVG_INC_DIR" \
     -framework Foundation -framework CoreGraphics -framework Metal -framework ParavirtualizedGraphics \
