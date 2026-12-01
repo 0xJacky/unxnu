@@ -414,7 +414,7 @@ diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_S
 diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_Store a/src/vmm/src/macos/pvg_bridge.m b/src/vmm/src/macos/pvg_bridge.m
 --- a/src/vmm/src/macos/pvg_bridge.m	1970-01-01 08:00:00
 +++ b/src/vmm/src/macos/pvg_bridge.m	2026-11-30 19:51:51
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,561 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// macOS 27 ParavirtualizedGraphics.framework MMIO + Zero-Copy Shared Framebuffer Bridge for UnXNU / libkrun
 +
@@ -523,7 +523,8 @@ diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_S
 +    for (size_t i = 0; i < ctx->num_ranges; i++) {
 +        uint64_t base = ctx->ranges[i].gpa;
 +        uint64_t rlen = ctx->ranges[i].len;
-+        if (gpa >= base && gpa + len <= base + rlen) {
++        /* gpa is guest-controlled: compare offsets, since gpa + len can wrap past 2^64 */
++        if (gpa >= base && len <= rlen && gpa - base <= rlen - len) {
 +            return (uint8_t *)ctx->ranges[i].hva + (gpa - base);
 +        }
 +    }
@@ -952,7 +953,10 @@ diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_S
 +            if (gpa == 0) {
 +                __atomic_store_n(&ctx->irq_page_hva, NULL, __ATOMIC_RELEASE);
 +            } else {
-+                pvg_irq_page_t *hva = (pvg_irq_page_t *)pvg_gpa_to_hva(ctx, gpa, sizeof(pvg_irq_page_t));
++                pvg_irq_page_t *hva = NULL;
++                if (gpa % _Alignof(pvg_irq_page_t) == 0) {
++                    hva = (pvg_irq_page_t *)pvg_gpa_to_hva(ctx, gpa, sizeof(pvg_irq_page_t));
++                }
 +                if (hva) {
 +                    hva->magic = 0x50564749U;
 +                    hva->version = 1;
@@ -960,7 +964,8 @@ diff -ruN --exclude=target --exclude=.empty --exclude=libkrun.pc --exclude=.DS_S
 +                    fprintf(stderr, "[pvg] registered shared IRQ page GPA=0x%llx -> HVA=%p\n",
 +                            (unsigned long long)gpa, hva);
 +                } else {
-+                    fprintf(stderr, "[pvg] WARNING: IRQ page GPA 0x%llx outside mapped RAM!\n",
++                    __atomic_store_n(&ctx->irq_page_hva, NULL, __ATOMIC_RELEASE);
++                    fprintf(stderr, "[pvg] WARNING: IRQ page GPA 0x%llx misaligned or outside mapped RAM!\n",
 +                            (unsigned long long)gpa);
 +                }
 +            }

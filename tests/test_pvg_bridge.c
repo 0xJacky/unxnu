@@ -34,6 +34,17 @@ int main(void) {
         assert(pvg_gpa_to_hva(&ctx, 0x200001000ULL, 4097) == NULL);
         assert(pvg_gpa_to_hva(&ctx, 0x100000000ULL, 64) == NULL);
 
+        /* Guest-controlled GPAs must not wrap past 2^64 or let len - gpa underflow */
+        assert(pvg_gpa_to_hva(&ctx, 0x200000000ULL + sizeof(fake_ram) - 64, 64) == fake_ram + sizeof(fake_ram) - 64);
+        assert(pvg_gpa_to_hva(&ctx, 0x200000000ULL + sizeof(fake_ram), 1) == NULL);
+        assert(pvg_gpa_to_hva(&ctx, 0x1ffffffffULL, 64) == NULL);
+        assert(pvg_gpa_to_hva(&ctx, UINT64_MAX, 1) == NULL);
+        assert(pvg_gpa_to_hva(&ctx, UINT64_MAX - 7, 64) == NULL);
+        assert(pvg_gpa_to_hva(&ctx, 0xfffffffffffffff0ULL, sizeof(pvg_irq_page_t)) == NULL);
+        assert(pvg_gpa_to_hva(&ctx, 0x200000000ULL, sizeof(fake_ram) + 1) == NULL);
+        assert(pvg_gpa_to_hva(&ctx, 0x200000000ULL, UINT64_MAX) == NULL);
+        assert(pvg_gpa_to_hva(&ctx, 0x200001000ULL, UINT64_MAX) == NULL);
+
         /* 2. Verify PVG Control MMIO registers & 64-bit shared IRQ page registration */
         assert(pvg_ctrl_mmio_read(&ctx, 0x00) == PVG_CTRL_MAGIC);
         assert(pvg_ctrl_mmio_read(&ctx, 0x04) == 0x4000U);
@@ -53,6 +64,27 @@ int main(void) {
         pvg_on_iosfc_irq(&ctx, 7);
         assert(irq->gfx_seq == 1U && irq->gfx_last_vec == 3U);
         assert(irq->iosfc_seq == 1U && irq->iosfc_last_vec == 7U);
+
+        /* A wrapping, out-of-RAM or misaligned GPA is refused and detaches the previous IRQ page */
+        const uint64_t bad_gpas[] = {
+            0xfffffffffffffff0ULL, 0xffffffffffffffe8ULL, 0x200000000ULL + sizeof(fake_ram) - 8, 0x200001002ULL,
+        };
+        uint8_t before[sizeof(fake_ram)];
+        for (size_t i = 0; i < sizeof(bad_gpas) / sizeof(bad_gpas[0]); i++) {
+            pvg_ctrl_mmio_write(&ctx, 0x10, 0x00001000U);
+            pvg_ctrl_mmio_write(&ctx, 0x14, 0x00000002U);
+            assert(ctx.irq_page_hva == irq);
+            memcpy(before, fake_ram, sizeof(before));
+            pvg_ctrl_mmio_write(&ctx, 0x10, (uint32_t)bad_gpas[i]);
+            pvg_ctrl_mmio_write(&ctx, 0x14, (uint32_t)(bad_gpas[i] >> 32));
+            assert(ctx.irq_page_hva == NULL);
+            pvg_on_gfx_irq(&ctx, 9);
+            pvg_on_iosfc_irq(&ctx, 9);
+            assert(memcmp(before, fake_ram, sizeof(before)) == 0);
+        }
+        pvg_ctrl_mmio_write(&ctx, 0x10, 0x00001000U);
+        pvg_ctrl_mmio_write(&ctx, 0x14, 0x00000002U);
+        assert(ctx.irq_page_hva == irq);
 
         /* Clearing GPA to 0 detaches IRQ page cleanly */
         pvg_ctrl_mmio_write(&ctx, 0x10, 0);
